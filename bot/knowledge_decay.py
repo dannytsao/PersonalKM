@@ -12,7 +12,7 @@ from openai import OpenAI
 
 logger = logging.getLogger(__name__)
 
-MODEL = "gpt-4o-mini"
+MODEL = "deepseek-v4-flash"
 
 
 def openai_client() -> OpenAI:

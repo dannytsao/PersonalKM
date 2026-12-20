@@ -53,7 +53,7 @@ if OpenAI:
 else:
     client = None
 
-MODEL = "gpt-4o-mini"
+MODEL = "deepseek-v4-flash"
 
 # Configuration
 DEVOPS_KEYWORDS = [

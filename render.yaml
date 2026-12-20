@@ -54,7 +54,7 @@ services:
       - key: OPENAI_API_KEY
         sync: false
       - key: OPENAI_MODEL
-        value: gpt-4.1-mini
+        value: deepseek-v4-flash
       - key: MINIMAX_API_KEY
         sync: false
       - key: DEEPSEEK_API_KEY

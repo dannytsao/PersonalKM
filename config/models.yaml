@@ -94,12 +94,12 @@ stages:
 
   # Vision: image → text extraction. Used when a LINE image message is
   # received (Threads "Copy as Image", Instagram screenshots, etc.).
-  # Ollama qwen2.5-vl:7b is free (Mac Mini); OpenAI gpt-4o-mini is the
-  # cloud fallback (~$0.003/image).  The extracted text flows into the
+  # Ollama qwen2.5-vl:7b is free (Mac Mini); MiniMax is the
+  # cloud fallback. The extracted text flows into the
   # normal ingest_synthesis pipeline as if it were pasted text.
   image_extract:
     primary:  ollama/qwen2.5vl:7b
-    fallback: [openai/gpt-4o-mini]
+    fallback: [minimax/MiniMax-M2.7-highspeed]
     max_output_tokens: 2000
     json_only: true
 
@@ -120,11 +120,11 @@ stages:
 
   # Capture bot: URL → summary + category JSON. Replaces the direct
   # AsyncOpenAI call in capture/link_processor.py:summarize_with_llm.
-  # DeepSeek primary (cheapest, best Chinese), MiniMax fallback, OpenAI
-  # last resort (may be out of credits — router handles gracefully).
+  # DeepSeek primary (cheapest, best Chinese), with MiniMax and local Ollama
+  # fallbacks.
   capture_summary:
     primary:  deepseek/deepseek-v4-flash
-    fallback: [minimax/MiniMax-M2.7-highspeed, openai/gpt-4.1-mini]
+    fallback: [minimax/MiniMax-M2.7-highspeed, "ollama/qwen3.5:9b"]
     max_output_tokens: 1000
     json_only: true
 
@@ -132,7 +132,7 @@ stages:
   # Higher token budget for the structured Markdown body.
   capture_youtube_deep_note:
     primary:  deepseek/deepseek-v4-flash
-    fallback: [minimax/MiniMax-M2.7-highspeed, openai/gpt-4.1-mini]
+    fallback: [minimax/MiniMax-M2.7-highspeed, "ollama/qwen3.5:9b"]
     max_output_tokens: 4000
     json_only: true
 

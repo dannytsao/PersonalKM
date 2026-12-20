@@ -156,13 +156,11 @@ class OpenAIClient:
     DEFAULT_BASE_URL = "https://api.openai.com/v1"
     
     AVAILABLE_MODELS = [
-        "gpt-4o",
-        "gpt-4o-mini",
         "gpt-4-turbo",
         "gpt-3.5-turbo",
     ]
     
-    DEFAULT_MODEL = "gpt-4o-mini"
+    DEFAULT_MODEL = "deepseek-v4-flash"
     
     def __init__(self, api_key: str, model: Optional[str] = None, base_url: Optional[str] = None):
         self.api_key = api_key
