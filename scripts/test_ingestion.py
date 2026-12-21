@@ -53,7 +53,7 @@ def test_ingestion():
     
     # Test 4: Check environment
     print(f"\n🔑 Test 4: Checking environment variables")
-    required_vars = ["VAULT_REPO_URL", "OPENAI_API_KEY"]
+    required_vars = ["VAULT_REPO_URL", "DEEPSEEK_API_KEY"]
     for var in required_vars:
         value = os.getenv(var)
         if value:

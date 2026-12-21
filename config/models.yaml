@@ -4,7 +4,7 @@
 # daily, so an exhausted provider comes back automatically the next day.
 #
 # Providers below match the current PersonalKM stack
-# (bot/llm_clients.py: MiniMax primary, OpenAI fallback; Ollama on Mac Mini).
+# (bot/llm_clients.py: MiniMax and DeepSeek cloud routes; Ollama on Mac Mini).
 
 providers:
   minimax:
@@ -51,9 +51,9 @@ stages:
   # sample tried. Every capture goes through this stage, so quality here
   # matters more than the negligible cost difference at this volume.
   ingest_synthesis:
-    primary:  deepseek/deepseek-v4-flash
+    primary:  deepseek/deepseek-flash
     fallback: [minimax/MiniMax-M2.7-highspeed, "ollama/qwen3.5:9b"]
-    # deepseek-v4-flash's internal reasoning pass counts against
+    # deepseek-flash's internal reasoning pass counts against
     # max_output_tokens (see entity_distillation below) — sized the same way.
     max_output_tokens: 4000
 
@@ -82,7 +82,7 @@ stages:
   # Query engine answers (LINE 我問)
   query_answer:
     primary:  minimax/MiniMax-M2.7-highspeed
-    fallback: [deepseek/deepseek-v4-flash, "ollama/qwen3.5:9b"]
+    fallback: [deepseek/deepseek-flash, "ollama/qwen3.5:9b"]
     max_output_tokens: 1500
 
   # Pre-ingestion raw note quality check (cheap — classification only)
@@ -94,12 +94,12 @@ stages:
 
   # Vision: image → text extraction. Used when a LINE image message is
   # received (Threads "Copy as Image", Instagram screenshots, etc.).
-  # Ollama qwen2.5-vl:7b is free (Mac Mini); OpenAI gpt-4o-mini is the
-  # cloud fallback (~$0.003/image).  The extracted text flows into the
+  # Ollama qwen2.5-vl:7b is free (Mac Mini); MiniMax is the
+  # cloud fallback. The extracted text flows into the
   # normal ingest_synthesis pipeline as if it were pasted text.
   image_extract:
     primary:  ollama/qwen2.5vl:7b
-    fallback: [openai/gpt-4o-mini]
+    fallback: [minimax/MiniMax-M3]
     max_output_tokens: 2000
     json_only: true
 
@@ -108,9 +108,9 @@ stages:
   # high-stakes (lossy, hard to notice if wrong) task, unlike entity_extraction
   # above — quality matters more than the cents/month cost difference.
   entity_distillation:
-    primary:  deepseek/deepseek-v4-flash
+    primary:  deepseek/deepseek-flash
     fallback: [minimax/MiniMax-M2.7-highspeed, "ollama/qwen3.5:9b"]
-    # deepseek-v4-flash emits an internal reasoning_content pass before the
+    # deepseek-flash emits an internal reasoning_content pass before the
     # actual JSON reply, and both count against max_output_tokens — 1500 was
     # too tight and the reasoning ate the whole budget, returning an empty
     # or truncated response (2026-07-19 real-vault dry-run). Raised to give
@@ -120,19 +120,19 @@ stages:
 
   # Capture bot: URL → summary + category JSON. Replaces the direct
   # AsyncOpenAI call in capture/link_processor.py:summarize_with_llm.
-  # DeepSeek primary (cheapest, best Chinese), MiniMax fallback, OpenAI
-  # last resort (may be out of credits — router handles gracefully).
+  # DeepSeek primary (cheapest, best Chinese), with MiniMax and local Ollama
+  # fallbacks.
   capture_summary:
-    primary:  deepseek/deepseek-v4-flash
-    fallback: [minimax/MiniMax-M2.7-highspeed, openai/gpt-4.1-mini]
+    primary:  deepseek/deepseek-flash
+    fallback: [minimax/MiniMax-M2.7-highspeed, "ollama/qwen3.5:9b"]
     max_output_tokens: 1000
     json_only: true
 
   # Capture bot: YouTube transcript → deep note with body_markdown.
   # Higher token budget for the structured Markdown body.
   capture_youtube_deep_note:
-    primary:  deepseek/deepseek-v4-flash
-    fallback: [minimax/MiniMax-M2.7-highspeed, openai/gpt-4.1-mini]
+    primary:  deepseek/deepseek-flash
+    fallback: [minimax/MiniMax-M2.7-highspeed, "ollama/qwen3.5:9b"]
     max_output_tokens: 4000
     json_only: true
 

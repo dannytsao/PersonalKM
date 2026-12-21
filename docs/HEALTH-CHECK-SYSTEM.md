@@ -107,7 +107,7 @@ The job has been **blocked since creation** because:
 
 To fix this cron job, either:
 
-1. **Pin a cheaper model** on the job (e.g. `openai/gpt-4o-mini` with low `max_tokens`)
+1. **Pin a cheaper model** on the job (e.g. `deepseek/deepseek-flash` with low `max_tokens`)
 2. **Reduce `max_tokens`** for the inherited OpenRouter model
 3. **Top up OpenRouter credits**
 
