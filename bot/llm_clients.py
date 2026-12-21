@@ -170,6 +170,16 @@ class DeepSeekClient:
             self.chat = None
             self._available = False
 
+    def chat_completions_create(self, model: str, messages: List[Any], **kwargs):
+        """Create a chat completion through the DeepSeek OpenAI-compatible API."""
+        if self._client:
+            return self._client.chat.completions.create(
+                model=model,
+                messages=messages,
+                **kwargs,
+            )
+        raise Exception("DeepSeek client not available (SDK not installed)")
+
     def list_models(self) -> List[str]:
         return self.AVAILABLE_MODELS.copy()
 
@@ -198,8 +208,11 @@ class OpenAIClient:
     
     def __init__(self, api_key: str, model: Optional[str] = None, base_url: Optional[str] = None):
         self.api_key = api_key
-        self.default_model = model or self.DEFAULT_MODEL
         self.base_url = base_url or os.getenv("OPENAI_BASE_URL") or self.DEFAULT_BASE_URL
+        if _is_local_base_url(self.base_url):
+            self.default_model = model or os.getenv("OLLAMA_MODEL") or self.DEFAULT_MODEL
+        else:
+            self.default_model = model or self.DEFAULT_MODEL
         # Ollama needs a larger context window for CJK-heavy content.
         # Default 2048 causes silent empty responses on multi-lingual notes.
         self._extra_body = None
@@ -253,7 +266,7 @@ class NoOpClient:
         """Always fails — use only for testing."""
         raise Exception(
             "No LLM API key available. "
-            "Set MINIMAX_API_KEY or OPENAI_API_KEY environment variable. "
+            "Set MINIMAX_API_KEY or DEEPSEEK_API_KEY environment variable. "
             "See docs/llm-wiki-v2-plan.md Phase 1 for setup."
         )
     
@@ -419,7 +432,7 @@ def get_default_client() -> tuple:
 
     # 5) No API key available — return no-op client
     logger.warning(
-        "No LLM API key found. Set MINIMAX_API_KEY or OPENAI_API_KEY. "
+        "No LLM API key found. Set MINIMAX_API_KEY, DEEPSEEK_API_KEY, or OPENAI_API_KEY. "
         "LLM features will be disabled."
     )
     return NoOpClient(), LLMClientInfo(

@@ -82,18 +82,18 @@ def diagnose_sample():
     
     # 5. Test entity extraction
     logger.info(f"\n[5] Testing AI entity extraction...")
-    api_key = os.getenv("OPENAI_API_KEY")
-    logger.info(f"    OpenAI API key available: {bool(api_key)}")
+    api_key = os.getenv("DEEPSEEK_API_KEY")
+    logger.info(f"    DeepSeek API key available: {bool(api_key)}")
     
     if api_key:
         try:
-            client = OpenAI(api_key=api_key)
-            logger.info(f"    ✅ OpenAI client initialized")
+            client = OpenAI(api_key=api_key, base_url="https://api.deepseek.com")
+            logger.info(f"    ✅ DeepSeek client initialized")
         except Exception as e:
             logger.error(f"    ❌ Failed to init OpenAI: {e}")
             return
     else:
-        logger.error(f"    ⚠️  OPENAI_API_KEY not set!")
+        logger.error(f"    ⚠️  DEEPSEEK_API_KEY not set!")
         return
     
     for f in sample_files[:1]:  # Just test first one
