@@ -5,27 +5,16 @@ Phase 4: Automated organization
 """
 import json
 import logging
-import os
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-# Only import OpenAI if needed
-try:
-    from openai import OpenAI
-except ImportError:
-    OpenAI = None
+from bot.llm_clients import DEEPSEEK_MODEL, get_deepseek_client
 
 logger = logging.getLogger(__name__)
 
-# Initialize OpenAI with API key from environment
-if OpenAI:
-    api_key = os.getenv("OPENAI_API_KEY")
-    client = OpenAI(api_key=api_key) if api_key else None
-else:
-    client = None
-
-MODEL = "deepseek-v4-flash"
+client = get_deepseek_client()
+MODEL = DEEPSEEK_MODEL
 
 # Configuration
 DEVOPS_KEYWORDS = [

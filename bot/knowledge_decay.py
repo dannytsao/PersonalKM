@@ -8,15 +8,18 @@ import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
-from openai import OpenAI
+from bot.llm_clients import DEEPSEEK_MODEL, DeepSeekClient, get_deepseek_client
 
 logger = logging.getLogger(__name__)
 
-MODEL = "deepseek-v4-flash"
+MODEL = DEEPSEEK_MODEL
 
 
-def openai_client() -> OpenAI:
-    return OpenAI()
+def deepseek_client() -> DeepSeekClient:
+    client = get_deepseek_client()
+    if client is None:
+        raise RuntimeError("DEEPSEEK_API_KEY is required for knowledge decay analysis")
+    return client
 
 # Configuration
 CURRENT_THRESHOLD_DAYS = 90  # 3 months = current
@@ -166,7 +169,7 @@ Respond ONLY with JSON (no other text):
     "related_topics": ["topic1", "topic2"]
 }}"""
         
-        response = openai_client().chat.completions.create(
+        response = deepseek_client().chat.completions.create(
             model=MODEL,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.5,

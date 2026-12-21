@@ -3,6 +3,7 @@ LLM Client Wrapper for PersonalKM
 
 Provides unified interface to LLM providers:
 - MiniMax (primary, OpenAI-compatible)
+- DeepSeek (OpenAI-compatible)
 - OpenAI (fallback)
 - No-op (when no API key available)
 
@@ -23,6 +24,10 @@ from typing import Optional, List, Union, Any
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
+
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEEPSEEK_API_KEY_ENV = "DEEPSEEK_API_KEY"
+DEEPSEEK_MODEL = "deepseek-flash"
 
 
 @dataclass
@@ -143,6 +148,35 @@ class MiniMaxClient:
         return bool(self.api_key)
 
 
+class DeepSeekClient:
+    """DeepSeek client using the OpenAI-compatible API endpoint."""
+
+    provider = "deepseek"
+    base_url = DEEPSEEK_BASE_URL
+    DEFAULT_MODEL = DEEPSEEK_MODEL
+    AVAILABLE_MODELS = [DEFAULT_MODEL]
+
+    def __init__(self, api_key: str, model: Optional[str] = None):
+        self.api_key = api_key
+        self.default_model = model or self.DEFAULT_MODEL
+        try:
+            from openai import OpenAI
+            self._client = OpenAI(api_key=self.api_key, base_url=self.base_url)
+            self.chat = self._client.chat
+            self._available = True
+        except ImportError:
+            logger.warning("OpenAI SDK not available for DeepSeek")
+            self._client = None
+            self.chat = None
+            self._available = False
+
+    def list_models(self) -> List[str]:
+        return self.AVAILABLE_MODELS.copy()
+
+    def is_available(self) -> bool:
+        return self._available and bool(self.api_key)
+
+
 class OpenAIClient:
     """
     OpenAI Chat Completions API client.
@@ -160,11 +194,11 @@ class OpenAIClient:
         "gpt-3.5-turbo",
     ]
     
-    DEFAULT_MODEL = "deepseek-v4-flash"
+    DEFAULT_MODEL = "gpt-4-turbo"
     
     def __init__(self, api_key: str, model: Optional[str] = None, base_url: Optional[str] = None):
         self.api_key = api_key
-        self.default_model = model or os.getenv("OPENAI_MODEL") or self.DEFAULT_MODEL
+        self.default_model = model or self.DEFAULT_MODEL
         self.base_url = base_url or os.getenv("OPENAI_BASE_URL") or self.DEFAULT_BASE_URL
         # Ollama needs a larger context window for CJK-heavy content.
         # Default 2048 causes silent empty responses on multi-lingual notes.
@@ -284,9 +318,8 @@ def get_openai_client() -> Optional[OpenAIClient]:
         logger.debug("OPENAI_API_KEY not set")
         return None
 
-    model = os.getenv("OPENAI_MODEL")
     try:
-        client = OpenAIClient(api_key=api_key, model=model)
+        client = OpenAIClient(api_key=api_key)
         if client.is_available():
             logger.info(f"OpenAI client initialized (model: {client.default_model}, base: {client.base_url})")
             return client
@@ -298,6 +331,23 @@ def get_openai_client() -> Optional[OpenAIClient]:
         return None
 
 
+def get_deepseek_client() -> Optional[DeepSeekClient]:
+    """Get a DeepSeek client when the dedicated API key is configured."""
+    api_key = os.getenv(DEEPSEEK_API_KEY_ENV)
+    if not api_key:
+        logger.debug("%s not set", DEEPSEEK_API_KEY_ENV)
+        return None
+    try:
+        client = DeepSeekClient(api_key=api_key)
+        if client.is_available():
+            logger.info(f"DeepSeek client initialized (model: {client.default_model})")
+            return client
+        logger.warning("DeepSeek client initialized but not available")
+    except Exception as e:
+        logger.error(f"Failed to initialize DeepSeek client: {e}")
+    return None
+
+
 def get_default_client() -> tuple:
     """
     Get the best available LLM client.
@@ -306,8 +356,9 @@ def get_default_client() -> tuple:
       1. LOCAL Ollama  — when OPENAI_BASE_URL is a localhost URL
                          AND Ollama is reachable. Zero-cost, on-device.
       2. MiniMax        — when MINIMAX_API_KEY is set (cloud, structured JSON expertise).
-      3. OpenAI cloud   — when OPENAI_API_KEY is set without a localhost OPENAI_BASE_URL.
-      4. NoOp           — graceful degradation (skip_llm=True downstream).
+      3. DeepSeek cloud — when DEEPSEEK_API_KEY is set.
+      4. OpenAI cloud   — when OPENAI_API_KEY is set without a localhost OPENAI_BASE_URL.
+      5. NoOp           — graceful degradation (skip_llm=True downstream).
 
     Returns:
         Tuple of (client, client_info). client is never None.
@@ -317,7 +368,7 @@ def get_default_client() -> tuple:
     api_key = os.getenv("OPENAI_API_KEY")
     if _is_local_base_url(base_url) and api_key:
         if _probe_ollama(base_url):
-            client = OpenAIClient(api_key=api_key, model=os.getenv("OPENAI_MODEL"))
+            client = OpenAIClient(api_key=api_key)
             if client.is_available():
                 logger.info(f"Local LLM OK: {base_url} model={client.default_model}")
                 info = LLMClientInfo(
@@ -344,7 +395,18 @@ def get_default_client() -> tuple:
         )
         return minimax, info
 
-    # 3) OpenAI cloud
+    # 3) DeepSeek cloud
+    deepseek = get_deepseek_client()
+    if deepseek:
+        info = LLMClientInfo(
+            provider="deepseek",
+            default_model=deepseek.default_model,
+            available_models=deepseek.list_models(),
+            base_url=deepseek.base_url,
+        )
+        return deepseek, info
+
+    # 4) OpenAI cloud
     openai = get_openai_client()
     if openai:
         info = LLMClientInfo(
@@ -355,7 +417,7 @@ def get_default_client() -> tuple:
         )
         return openai, info
 
-    # 4) No API key available — return no-op client
+    # 5) No API key available — return no-op client
     logger.warning(
         "No LLM API key found. Set MINIMAX_API_KEY or OPENAI_API_KEY. "
         "LLM features will be disabled."
