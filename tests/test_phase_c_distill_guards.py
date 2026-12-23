@@ -82,8 +82,13 @@ class PhaseCDistillGuards(unittest.TestCase):
 
     def test_default_budget_path_is_outside_vault(self):
         from scripts.distill_cron import default_budget_path
-        with patch.dict(os.environ, {}, clear=True), patch("scripts.distill_cron.Path.home", side_effect=AssertionError("home path touched")):
-            self.assertRaises(AssertionError, default_budget_path)
+        with patch.dict(os.environ, {}, clear=True), patch(
+            "scripts.distill_cron.Path.home", return_value=Path("/fake/home")
+        ):
+            path = default_budget_path()
+        self.assertNotIn("Personalkm-vault", str(path))
+        self.assertIn("Library/Application Support/PersonalKM", str(path))
+        self.assertEqual(path.name, "phase_c_distill_budget.json")
 
     def test_round_limiter_counts_retry_attempts_and_budget_state(self):
         with tempfile.TemporaryDirectory() as td:
