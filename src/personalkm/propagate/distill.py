@@ -251,23 +251,16 @@ class DistillationPreview:
     error: Optional[str] = None
 
 
-def migrate_legacy_hash(path: Path) -> bool:
-    """Persist a source hash for an old distilled page without invoking LLM."""
-    content = path.read_text(encoding="utf-8")
-    fm_text, body = split_frontmatter(content)
-    if fm_text is None or "last_distilled:" not in fm_text or "distill_source_hash:" in fm_text:
-        return False
-    new_fm = _set_field(fm_text, "distill_source_hash", distillation_source_hash(body))
-    path.write_text(join_frontmatter(new_fm, body), encoding="utf-8")
-    return True
-
-
-def preview_distillation(path: Path, call_llm: bool = True, route_kwargs: Optional[dict] = None) -> DistillationPreview:
+def preview_distillation(path: Path, call_llm: bool = True, route_kwargs: Optional[dict] = None,
+                         legacy_source_hash: Optional[str] = None) -> DistillationPreview:
     """Compute whether *path* would trigger distillation, and preview the
     LLM's proposed summary. Never writes anything back to *path*."""
     content = path.read_text(encoding="utf-8")
     fm, body = _parse_frontmatter(content)
     title = fm.get("title", path.stem)
+    if legacy_source_hash and fm.get("distill_source_hash") is None:
+        if distillation_source_hash(body) != legacy_source_hash:
+            fm = {key: value for key, value in fm.items() if key not in {"last_distilled", "captures_count"}}
     check = check_trigger(fm, body)
 
     preview = DistillationPreview(
@@ -305,8 +298,6 @@ def scan_for_candidates(wiki_path: Path, call_llm: bool = True, migrate_legacy: 
                 preview = preview_distillation(fpath, call_llm=call_llm)
             except FileNotFoundError:
                 continue
-            if migrate_legacy and not preview.triggered and preview.reason == "legacy page needs hash migration":
-                migrate_legacy_hash(fpath)
             if preview.triggered:
                 previews.append(preview)
     return previews

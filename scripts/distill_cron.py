@@ -38,6 +38,7 @@ import sys
 import time
 import json
 import fcntl
+import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -58,6 +59,49 @@ def default_budget_path() -> Path:
 
 class DistillRoundStopped(RuntimeError):
     """Normal stop signal for a 402 or exhausted Phase C budget."""
+
+
+class LegacySidecar:
+    """Vault-external index for legacy page source hashes."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.data: dict = {}
+
+    def load(self) -> None:
+        if not self.path.exists():
+            self.data = {}
+            return
+        raw = self.path.read_text(encoding="utf-8")
+        if not raw.strip():
+            self.data = {}
+            return
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise DistillRoundStopped("budget sidecar state corrupted: invalid JSON") from exc
+        if not isinstance(parsed, dict):
+            raise DistillRoundStopped("budget sidecar state corrupted: expected JSON object")
+        self.data = parsed
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(self.data, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+    def key(self, path: Path, vault_root: Path) -> str:
+        return path.relative_to(vault_root).as_posix()
 
 
 class DistillBudget:
@@ -84,11 +128,16 @@ class DistillBudget:
 
     def _load_locked(self, fh) -> dict:
         fh.seek(0)
-        try:
-            data = json.load(fh)
-            return data if isinstance(data, dict) else {}
-        except (json.JSONDecodeError, ValueError):
+        raw = fh.read()
+        if not raw.strip():
             return {}
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise DistillRoundStopped("budget state corrupted: invalid JSON") from exc
+        if not isinstance(data, dict):
+            raise DistillRoundStopped("budget state corrupted: expected JSON object")
+        return data
 
     def _save_locked(self, fh, data: dict) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -98,6 +147,22 @@ class DistillBudget:
         fh.flush()
         os.fsync(fh.fileno())
 
+    def validate(self) -> None:
+        if not self.state_path.exists():
+            return
+        with self.state_path.open("r+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                raw = fh.read()
+                if raw.strip():
+                    parsed = json.loads(raw)
+                    if not isinstance(parsed, dict):
+                        raise DistillRoundStopped("budget state corrupted: expected JSON object")
+            except json.JSONDecodeError as exc:
+                raise DistillRoundStopped("budget state corrupted: invalid JSON") from exc
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
     def consume_attempt(self, provider_name: str = "") -> None:
         if self.round_attempts >= self.round_limit:
             raise DistillRoundStopped(f"round attempt limit reached ({self.round_limit})")
@@ -105,7 +170,9 @@ class DistillBudget:
         if provider_name == "ollama":
             return
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.state_path.open("a+", encoding="utf-8") as fh:
+        fd = os.open(self.state_path, os.O_RDWR | os.O_CREAT, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a+", encoding="utf-8") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             try:
                 today = self._today()
@@ -127,6 +194,33 @@ def _is_http_402(exc: Exception) -> bool:
     return (getattr(exc, "status_code", None) == 402 or
             getattr(response, "status_code", None) == 402 or
             "HTTP 402" in str(exc))
+
+
+def _legacy_candidates(wiki_path: Path, vault_root: Path, sidecar: LegacySidecar,
+                       preview_distillation, parse_frontmatter, source_hash) -> list:
+    candidates = []
+    for subdir in ("entities", "concepts"):
+        for path in sorted((wiki_path / subdir).glob("*.md")):
+            try:
+                fm, body = parse_frontmatter(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            if not fm.get("last_distilled") or fm.get("distill_source_hash"):
+                continue
+            key = sidecar.key(path, vault_root)
+            current = source_hash(body)
+            previous = sidecar.data.get(key)
+            if previous is None:
+                sidecar.data[key] = {"source_hash": current, "captures_count": len(re.findall(r"^#{2,3}[^\n]*\(\d{4}-\d{2}-\d{2}\)", body, re.MULTILINE))}
+                continue
+            if not isinstance(previous, dict):
+                raise DistillRoundStopped("budget sidecar state corrupted: invalid entry")
+            if previous.get("source_hash") == current:
+                continue
+            candidate = preview_distillation(path, call_llm=False, legacy_source_hash=previous.get("source_hash"))
+            if candidate.triggered:
+                candidates.append(candidate)
+    return candidates
 
 
 def run_git(args: list[str], cwd: Path) -> str:
@@ -203,10 +297,27 @@ def run_distill(
     sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
     from personalkm.propagate.distill import (
         scan_for_candidates, apply_distillation, preview_distillation,
+        _parse_frontmatter, distillation_source_hash,
     )
 
+    budget_path = Path(os.getenv("PERSONALKM_PHASE_C_BUDGET_FILE", str(default_budget_path())))
+    budget = DistillBudget(budget_path)
+    try:
+        budget.validate()
+        sidecar = LegacySidecar(budget_path.with_name("phase_c_distill_sidecar.json"))
+        sidecar.load()
+    except DistillRoundStopped as exc:
+        logger.error("Stopping Phase C round: %s", exc)
+        return {"status": "stopped", "exit_code": 75, "message": str(exc), "pages_distilled": 0}
+
     logger.info("Scanning for distillation candidates...")
-    candidates = scan_for_candidates(wiki_path, call_llm=False, migrate_legacy=not dry_run)
+    candidates = scan_for_candidates(wiki_path, call_llm=False)
+    if not dry_run:
+        candidates.extend(_legacy_candidates(
+            wiki_path, vault_root, sidecar, preview_distillation,
+            _parse_frontmatter, distillation_source_hash,
+        ))
+        sidecar.save()
     logger.info(f"Found {len(candidates)} pages that trigger distillation.")
 
     if not candidates:
@@ -217,11 +328,6 @@ def run_distill(
     if limit > 0 and len(candidates) > limit:
         logger.info(f"Limiting to {limit} pages (of {len(candidates)} candidates)")
         candidates = candidates[:limit]
-
-    budget = DistillBudget(Path(os.getenv(
-        "PERSONALKM_PHASE_C_BUDGET_FILE",
-        str(default_budget_path()),
-    )))
 
     # Step 4: Distill each page
     written = 0
