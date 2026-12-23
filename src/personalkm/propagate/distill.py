@@ -49,6 +49,7 @@ would only matter after many repeated cycles on the same page.
 from __future__ import annotations
 
 import re
+import hashlib
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -148,6 +149,28 @@ def _parse_frontmatter(content: str) -> tuple[dict, str]:
     return fm, body
 
 
+def distillation_source(body: str) -> str:
+    """Return capture source text, excluding the generated summary section.
+
+    Fold-preserve distillation places prior captures inside ``<details>`` and
+    later captures may be appended outside it. Both regions therefore belong
+    in the hash; only the generated ``## 濃縮摘要`` prefix is excluded.
+    """
+    details = re.search(r"<details>\s*<summary>.*?</summary>\s*(.*?)\s*</details>", body, re.DOTALL)
+    if not details:
+        return body.strip()
+    prefix = body[:details.start()]
+    summary = re.search(r"^## 濃縮摘要[（(].*?$", prefix, re.MULTILINE)
+    if summary:
+        prefix = prefix[:summary.start()]
+    suffix = body[details.end():]
+    return f"{prefix}\n{details.group(1)}\n{suffix}".strip()
+
+
+def distillation_source_hash(body: str) -> str:
+    return hashlib.sha256(distillation_source(body).encode("utf-8")).hexdigest()
+
+
 def count_captures(body: str) -> int:
     """Count '## Title (YYYY-MM-DD)' / '### Title (YYYY-MM-DD)' capture entries."""
     return len(_CAPTURE_HEADING_RE.findall(body))
@@ -164,6 +187,19 @@ class DistillationCheck:
 def check_trigger(fm: dict, body: str, today: Optional[date] = None) -> DistillationCheck:
     today = today or date.today()
     captures_count = count_captures(body)
+    current_hash = distillation_source_hash(body)
+    if fm.get("distill_source_hash") == current_hash:
+        return DistillationCheck(False, "source unchanged since last distillation", captures_count, 0)
+    # Migration behavior for old pages: a prior successful distillation with
+    # no hash is considered processed. This avoids a one-time full-vault rerun;
+    # newly-written pages carry a hash and can detect source changes precisely.
+    if fm.get("distill_source_hash") is None and fm.get("last_distilled"):
+        try:
+            previous_count = int(str(fm.get("captures_count", "0")))
+        except ValueError:
+            previous_count = 0
+        if not previous_count or captures_count <= previous_count:
+            return DistillationCheck(False, "legacy page needs hash migration", captures_count, 0)
     if captures_count >= CAPTURES_THRESHOLD:
         return DistillationCheck(
             True, f"captures_count {captures_count} >= {CAPTURES_THRESHOLD}",
@@ -213,14 +249,19 @@ class DistillationPreview:
     proposed_summary: Optional[str] = None
     proposed_key_facts: Optional[list] = None
     error: Optional[str] = None
+    legacy_source_hash: Optional[str] = None
 
 
-def preview_distillation(path: Path, call_llm: bool = True) -> DistillationPreview:
+def preview_distillation(path: Path, call_llm: bool = True, route_kwargs: Optional[dict] = None,
+                         legacy_source_hash: Optional[str] = None) -> DistillationPreview:
     """Compute whether *path* would trigger distillation, and preview the
     LLM's proposed summary. Never writes anything back to *path*."""
     content = path.read_text(encoding="utf-8")
     fm, body = _parse_frontmatter(content)
     title = fm.get("title", path.stem)
+    if legacy_source_hash and fm.get("distill_source_hash") is None:
+        if distillation_source_hash(body) != legacy_source_hash:
+            fm = {key: value for key, value in fm.items() if key not in {"last_distilled", "captures_count"}}
     check = check_trigger(fm, body)
 
     preview = DistillationPreview(
@@ -234,16 +275,19 @@ def preview_distillation(path: Path, call_llm: bool = True) -> DistillationPrevi
                 build_distillation_prompt(title, body),
                 system=DISTILL_SYSTEM_PROMPT,
                 expect_json=True,
+                **(route_kwargs or {}),
             )
             preview.proposed_summary = result.get("summary")
             key_facts = result.get("key_facts") or []
             preview.proposed_key_facts = attach_source_links(key_facts, body)
         except Exception as e:
+            if getattr(e, "status_code", None) == 402 or "HTTP 402" in str(e) or "attempt limit" in str(e) or "daily cloud budget" in str(e):
+                raise
             preview.error = str(e)
     return preview
 
 
-def scan_for_candidates(wiki_path: Path, call_llm: bool = True) -> list[DistillationPreview]:
+def scan_for_candidates(wiki_path: Path, call_llm: bool = True, migrate_legacy: bool = False) -> list[DistillationPreview]:
     """Scan wiki/entities/ + wiki/concepts/ for pages that trigger distillation."""
     previews = []
     for subdir in ("entities", "concepts"):
@@ -313,6 +357,7 @@ def apply_distillation(path: Path, preview: DistillationPreview) -> bool:
     distill_count = _get_int_field(fm_text, "distill_count") + 1
 
     fm_text = _set_field(fm_text, "last_distilled", today)
+    fm_text = _set_field(fm_text, "distill_source_hash", distillation_source_hash(body))
     fm_text = _set_field(fm_text, "distill_count", str(distill_count))
     fm_text = _set_field(fm_text, "captures_count", str(preview.captures_count))
     fm_text = _set_field(fm_text, "active_captures", "0")

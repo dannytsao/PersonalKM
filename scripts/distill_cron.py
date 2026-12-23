@@ -36,6 +36,13 @@ import logging
 import os
 import sys
 import time
+import json
+import fcntl
+import re
+import hashlib
+import tempfile
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 logging.basicConfig(
@@ -43,6 +50,198 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger("phase_c")
+
+
+def default_budget_path() -> Path:
+    override = os.getenv("PERSONALKM_PHASE_C_BUDGET_FILE")
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / "Library" / "Application Support" / "PersonalKM" / "phase_c_distill_budget.json"
+
+
+class DistillRoundStopped(RuntimeError):
+    """Normal stop signal for a 402 or exhausted Phase C budget."""
+
+
+class LegacySidecar:
+    """Vault-external index for legacy page source hashes."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.lock_path = path.with_name(path.name + ".lock")
+        self.data: dict = {}
+
+    def load(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                if not self.path.exists():
+                    self.data = {}
+                    return
+                raw = self.path.read_text(encoding="utf-8")
+                if not raw.strip():
+                    self.data = {}
+                    return
+                try:
+                    parsed = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    raise DistillRoundStopped("budget sidecar state corrupted: invalid JSON") from exc
+                if not isinstance(parsed, dict):
+                    raise DistillRoundStopped("budget sidecar state corrupted: expected JSON object")
+                self.data = parsed
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            temp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=self.path.parent,
+                    prefix=f".{self.path.name}.", delete=False,
+                ) as temp:
+                    temp_path = Path(temp.name)
+                    os.fchmod(temp.fileno(), 0o600)
+                    json.dump(self.data, temp, ensure_ascii=False, indent=2)
+                    temp.flush()
+                    os.fsync(temp.fileno())
+                os.replace(temp_path, self.path)
+                os.chmod(self.path, 0o600)
+            finally:
+                if temp_path and temp_path.exists():
+                    temp_path.unlink()
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def key(self, path: Path, vault_root: Path) -> str:
+        vault_id = hashlib.sha256(str(vault_root.resolve()).encode("utf-8")).hexdigest()[:16]
+        return f"{vault_id}:{path.relative_to(vault_root).as_posix()}"
+
+
+class DistillBudget:
+    """Cross-process daily cost estimate plus per-run attempt limiter.
+
+    Cloud distillation is conservatively estimated at $0.01 per provider
+    attempt (including retries), so 50 attempts is the $0.50 daily ceiling.
+    The JSON state is keyed by Asia/Taipei calendar date and written before
+    each attempt, making concurrent/next-process runs observe the same cap.
+    """
+
+    def __init__(self, state_path: Path, *, daily_usd: float = 0.5,
+                 usd_per_attempt: float = 0.01, round_limit: int = 50,
+                 now_fn=None):
+        self.state_path = state_path
+        self.daily_usd = daily_usd
+        self.usd_per_attempt = usd_per_attempt
+        self.round_limit = round_limit
+        self.round_attempts = 0
+        self.now_fn = now_fn or (lambda: datetime.now(ZoneInfo("Asia/Taipei")))
+
+    def _today(self) -> str:
+        return self.now_fn().date().isoformat()
+
+    def _load_locked(self, fh) -> dict:
+        fh.seek(0)
+        raw = fh.read()
+        if not raw.strip():
+            return {}
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise DistillRoundStopped("budget state corrupted: invalid JSON") from exc
+        if not isinstance(data, dict):
+            raise DistillRoundStopped("budget state corrupted: expected JSON object")
+        return data
+
+    def _save_locked(self, fh, data: dict) -> None:
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        fh.seek(0)
+        fh.truncate()
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+    def validate(self) -> None:
+        if not self.state_path.exists():
+            return
+        with self.state_path.open("r+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                raw = fh.read()
+                if raw.strip():
+                    parsed = json.loads(raw)
+                    if not isinstance(parsed, dict):
+                        raise DistillRoundStopped("budget state corrupted: expected JSON object")
+            except json.JSONDecodeError as exc:
+                raise DistillRoundStopped("budget state corrupted: invalid JSON") from exc
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    def consume_attempt(self, provider_name: str = "") -> None:
+        if self.round_attempts >= self.round_limit:
+            raise DistillRoundStopped(f"round attempt limit reached ({self.round_limit})")
+        self.round_attempts += 1
+        if provider_name == "ollama":
+            return
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.state_path, os.O_RDWR | os.O_CREAT, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                today = self._today()
+                data = self._load_locked(fh)
+                state = data.get(today, {"attempts": 0, "estimated_usd": 0.0})
+                spent = float(state.get("estimated_usd", 0.0))
+                if spent + self.usd_per_attempt > self.daily_usd + 1e-9:
+                    raise DistillRoundStopped(f"daily cloud budget reached (${self.daily_usd:.2f})")
+                state["attempts"] = int(state.get("attempts", 0)) + 1
+                state["estimated_usd"] = round(spent + self.usd_per_attempt, 6)
+                data[today] = state
+                self._save_locked(fh, data)
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _is_http_402(exc: Exception) -> bool:
+    response = getattr(exc, "response", None)
+    return (getattr(exc, "status_code", None) == 402 or
+            getattr(response, "status_code", None) == 402 or
+            "HTTP 402" in str(exc))
+
+
+def _legacy_candidates(wiki_path: Path, vault_root: Path, sidecar: LegacySidecar,
+                       preview_distillation, parse_frontmatter, source_hash) -> list:
+    candidates = []
+    for subdir in ("entities", "concepts"):
+        for path in sorted((wiki_path / subdir).glob("*.md")):
+            try:
+                fm, body = parse_frontmatter(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            if not fm.get("last_distilled") or fm.get("distill_source_hash"):
+                continue
+            key = sidecar.key(path, vault_root)
+            current = source_hash(body)
+            previous = sidecar.data.get(key)
+            if previous is None:
+                sidecar.data[key] = {"source_hash": current, "captures_count": len(re.findall(r"^#{2,3}[^\n]*\(\d{4}-\d{2}-\d{2}\)", body, re.MULTILINE))}
+                continue
+            if not isinstance(previous, dict):
+                raise DistillRoundStopped("budget sidecar state corrupted: invalid entry")
+            if previous.get("source_hash") == current:
+                continue
+            candidate = preview_distillation(path, call_llm=False, legacy_source_hash=previous.get("source_hash"))
+            candidate.legacy_source_hash = previous.get("source_hash")
+            if candidate.triggered:
+                candidates.append(candidate)
+    return candidates
 
 
 def run_git(args: list[str], cwd: Path) -> str:
@@ -115,29 +314,68 @@ def run_distill(
         except Exception as e:
             logger.warning(f"Git sync failed (continuing anyway): {e}")
 
-    # Step 2: Scan for candidates
+    # Step 2: Scan metadata only. No LLM calls happen until after limit.
     sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
-    from personalkm.propagate.distill import scan_for_candidates, apply_distillation
+    from personalkm.propagate.distill import (
+        scan_for_candidates, apply_distillation, preview_distillation,
+        _parse_frontmatter, distillation_source_hash,
+    )
+
+    budget_path = Path(os.getenv("PERSONALKM_PHASE_C_BUDGET_FILE", str(default_budget_path())))
+    budget = DistillBudget(budget_path)
+    try:
+        budget.validate()
+        sidecar = LegacySidecar(budget_path.with_name("phase_c_distill_sidecar.json"))
+        sidecar.load()
+    except DistillRoundStopped as exc:
+        logger.error("Stopping Phase C round: %s", exc)
+        return {"status": "stopped", "exit_code": 75, "message": str(exc), "pages_distilled": 0}
 
     logger.info("Scanning for distillation candidates...")
-    previews = scan_for_candidates(wiki_path, call_llm=True)
-    logger.info(f"Found {len(previews)} pages that trigger distillation.")
+    candidates = scan_for_candidates(wiki_path, call_llm=False)
+    if not dry_run:
+        try:
+            candidates.extend(_legacy_candidates(
+                wiki_path, vault_root, sidecar, preview_distillation,
+                _parse_frontmatter, distillation_source_hash,
+            ))
+            sidecar.save()
+        except DistillRoundStopped as exc:
+            logger.error("Stopping Phase C round: %s", exc)
+            return {"status": "stopped", "exit_code": 75, "message": str(exc), "pages_distilled": 0}
+    logger.info(f"Found {len(candidates)} pages that trigger distillation.")
 
-    if not previews:
+    if not candidates:
         logger.info("Nothing to distill — all caught up!")
         return {"status": "success", "pages_distilled": 0, "duration_seconds": time.time() - start_time}
 
-    # Step 3: Apply limit
-    if limit > 0 and len(previews) > limit:
-        logger.info(f"Limiting to {limit} pages (of {len(previews)} candidates)")
-        previews = previews[:limit]
+    # Step 3: Apply limit before any LLM call.
+    if limit > 0 and len(candidates) > limit:
+        logger.info(f"Limiting to {limit} pages (of {len(candidates)} candidates)")
+        candidates = candidates[:limit]
 
     # Step 4: Distill each page
     written = 0
     skipped = 0
     errors = 0
+    stopped_reason = None
 
-    for p in previews:
+    for candidate in candidates:
+        try:
+            p = preview_distillation(candidate.path, call_llm=True,
+                                     route_kwargs={"attempt_callback": budget.consume_attempt},
+                                     legacy_source_hash=candidate.legacy_source_hash)
+        except Exception as e:
+            if _is_http_402(e):
+                logger.error("HTTP 402 received; stopping entire Phase C round immediately")
+                stopped_reason = "HTTP 402 payment required"
+                break
+            if isinstance(e, DistillRoundStopped):
+                logger.warning("Stopping Phase C round: %s", e)
+                stopped_reason = str(e)
+                break
+            p = candidate
+            p.error = str(e)
         rel_path = p.path.relative_to(vault_root)
         logger.info(f"Processing: {rel_path} (captures={p.captures_count})")
 
@@ -211,7 +449,9 @@ def run_distill(
     logger.info("=" * 70)
 
     return {
-        "status": "success",
+        "status": "stopped" if stopped_reason else "success",
+        "exit_code": 75 if stopped_reason else 0,
+        "message": stopped_reason or "",
         "pages_distilled": written,
         "pages_skipped": skipped,
         "errors": errors,
@@ -235,7 +475,4 @@ if __name__ == "__main__":
     vault_root = Path(args.vault).expanduser()
     result = run_distill(vault_root, limit=args.limit, dry_run=args.dry_run)
 
-    if result.get("status") == "error":
-        sys.exit(1)
-    else:
-        sys.exit(0)
+    sys.exit(int(result.get("exit_code", 1 if result.get("status") != "success" else 0)))

@@ -15,6 +15,7 @@ shape (stub/platform/worker_status/...) and are not covered by this contract
 yet — tracked as a separate follow-up, not solved here.
 """
 import re
+import unittest
 from pathlib import Path
 
 import yaml
@@ -36,7 +37,13 @@ WIKI_REQUIRED = {"title", "created", "updated", "type", "sources", "confidence"}
 # contested/contradictions: structurally supported by
 # ingestion_wiki_helpers.build_frontmatter's key_order but nothing populates
 # them yet — reserved, not yet in active use.
-WIKI_OPTIONAL = {"topic", "tags", "canonical", "contested", "contradictions"}
+WIKI_OPTIONAL = {
+    "topic", "tags", "canonical", "contested", "contradictions",
+    # Phase C idempotence/provenance fields. They are optional because older
+    # pages predate the guard and are migrated lazily without a full rerun.
+    "last_distilled", "distill_count", "captures_count", "active_captures",
+    "distill_source_hash",
+}
 
 # Stub pages (personalkm.resolve.runner._create_stub).
 # Every stub must have these fields regardless of platform.
@@ -93,3 +100,16 @@ def test_stub_fixtures_conform():
         assert not missing, f"{p.name}: missing required stub fields {missing}"
         unknown = fm.keys() - STUB_REQUIRED - STUB_OPTIONAL
         assert not unknown, f"{p.name}: unknown fields {unknown} (update contract?)"
+
+
+class FrontmatterSchemaUnittest(unittest.TestCase):
+    """Expose the contract to unittest discovery used by offline CI."""
+
+    def test_raw_contract(self):
+        test_raw_fixtures_have_no_frontmatter()
+
+    def test_wiki_contract(self):
+        test_wiki_fixtures_conform()
+
+    def test_stub_contract(self):
+        test_stub_fixtures_conform()
