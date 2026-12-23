@@ -503,6 +503,10 @@ except ValueError:
     _PULL_TIMEOUT_SECONDS = 30
 _PULL_MAX_ATTEMPTS = 3
 _PULL_BACKOFF_SECONDS = 2
+try:
+    _PULL_MAX_SECONDS = max(1, int(os.getenv("ASKDANNY_VAULT_PULL_MAX_SECONDS", "45")))
+except ValueError:
+    _PULL_MAX_SECONDS = 45
 _last_pull_ts: float = 0.0
 _last_pull_error: str = ""
 _last_pull_success_commit: str | None = None
@@ -548,16 +552,29 @@ def _ensure_sparse_checkout(root: Path) -> bool:
 
 def _pull_vault_with_retries(root: Path) -> None:
     global _last_pull_error, _last_pull_success_commit, _last_pull_success_date
-    lock = root / ".git" / "index.lock"
-    if lock.exists():
-        _last_pull_error = "git pull blocked: .git/index.lock exists"
-        logger.warning("Vault auto-pull skipped (%s)", _last_pull_error)
-        return
     command = ["git", "pull", "--ff-only", "origin", "main"]
-    for attempt in range(1, _PULL_MAX_ATTEMPTS + 1):
+    started = time.monotonic()
+    attempt = 0
+    sparse_extra_used = False
+    sparse_extra_pending = False
+    while attempt < _PULL_MAX_ATTEMPTS or sparse_extra_pending:
+        if time.monotonic() - started >= _PULL_MAX_SECONDS:
+            logger.warning("Vault auto-pull wall-clock limit reached (%ss)", _PULL_MAX_SECONDS)
+            return
+        lock = root / ".git" / "index.lock"
+        if lock.exists():
+            if not _last_pull_error:
+                _last_pull_error = "git pull blocked: .git/index.lock exists"
+            logger.warning("Vault auto-pull skipped (%s)", _last_pull_error)
+            return
+        if attempt >= _PULL_MAX_ATTEMPTS:
+            sparse_extra_pending = False
+            sparse_extra_used = True
+        attempt += 1
         try:
+            remaining = _PULL_MAX_SECONDS - (time.monotonic() - started)
             result = subprocess.run(command, cwd=str(root), capture_output=True,
-                                    text=True, timeout=_PULL_TIMEOUT_SECONDS)
+                                    text=True, timeout=min(_PULL_TIMEOUT_SECONDS, max(1, remaining)))
             if result.returncode == 0:
                 _last_pull_error = ""
                 try:
@@ -567,23 +584,28 @@ def _pull_vault_with_retries(root: Path) -> None:
                     )
                     if metadata.returncode == 0 and metadata.stdout.strip():
                         _last_pull_success_commit, _last_pull_success_date = metadata.stdout.strip().split(" ", 1)
-                except (OSError, subprocess.SubprocessError, ValueError):
+                except Exception:
                     pass
                 return
             _last_pull_error = f"git pull rc={result.returncode}: {(result.stderr or result.stdout or '').strip()[:200]}"
         except subprocess.TimeoutExpired:
             _last_pull_error = f"git pull timed out after {_PULL_TIMEOUT_SECONDS}s"
-        except OSError as exc:
+        except Exception as exc:
             _last_pull_error = f"pull exception: {exc}"
         # Preserve the pre-existing sparse re-init recovery: a failed pull
         # gets another attempt when sparse configuration was repaired.
-        if _ensure_sparse_checkout(root):
+        if _ensure_sparse_checkout(root) and not sparse_extra_used:
+            sparse_extra_pending = True
             logger.warning("Vault auto-pull sparse checkout reinitialized; retrying")
-        if attempt < _PULL_MAX_ATTEMPTS:
+        if attempt < _PULL_MAX_ATTEMPTS or sparse_extra_used:
             delay = min(_PULL_BACKOFF_SECONDS * (2 ** (attempt - 1)), 8)
+            remaining = _PULL_MAX_SECONDS - (time.monotonic() - started)
+            if remaining <= 0:
+                return
+            delay = min(delay, remaining)
             logger.warning("Vault auto-pull attempt %d/%d failed (%s); retrying in %ss", attempt, _PULL_MAX_ATTEMPTS, _last_pull_error, delay)
             time.sleep(delay)
-    logger.warning("Vault auto-pull exhausted %d attempts (%s)", _PULL_MAX_ATTEMPTS, _last_pull_error)
+    logger.warning("Vault auto-pull exhausted %d attempts (%s)", attempt, _last_pull_error)
 
 
 def _maybe_pull_vault(root: Path) -> None:
