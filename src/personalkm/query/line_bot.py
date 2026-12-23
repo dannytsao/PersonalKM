@@ -497,8 +497,20 @@ def vault_root(cfg: dict) -> Optional[Path]:
 # /health output (see _vault_diagnostics) instead of being invisible.
 
 _PULL_INTERVAL = 600  # seconds — re-pull at most every 10 minutes
+try:
+    _PULL_TIMEOUT_SECONDS = max(1, int(os.getenv("ASKDANNY_VAULT_PULL_TIMEOUT_SECONDS", "30")))
+except ValueError:
+    _PULL_TIMEOUT_SECONDS = 30
+_PULL_MAX_ATTEMPTS = 3
+_PULL_BACKOFF_SECONDS = 2
+try:
+    _PULL_MAX_SECONDS = max(1, int(os.getenv("ASKDANNY_VAULT_PULL_MAX_SECONDS", "45")))
+except ValueError:
+    _PULL_MAX_SECONDS = 45
 _last_pull_ts: float = 0.0
 _last_pull_error: str = ""
+_last_pull_success_commit: str | None = None
+_last_pull_success_date: str | None = None
 
 _SPARSE_PATHS = ["/wiki/_registry/**"] + [f"/{p}" for p in ALLOWED_PAGES]
 
@@ -538,54 +550,81 @@ def _ensure_sparse_checkout(root: Path) -> bool:
         return False
 
 
+def _pull_vault_with_retries(root: Path) -> None:
+    global _last_pull_error, _last_pull_success_commit, _last_pull_success_date
+    command = ["git", "pull", "--ff-only", "origin", "main"]
+    started = time.monotonic()
+    attempt = 0
+    sparse_extra_used = False
+    sparse_extra_pending = False
+    while attempt < _PULL_MAX_ATTEMPTS or sparse_extra_pending:
+        if time.monotonic() - started >= _PULL_MAX_SECONDS:
+            logger.warning("Vault auto-pull wall-clock limit reached (%ss)", _PULL_MAX_SECONDS)
+            return
+        lock = root / ".git" / "index.lock"
+        if lock.exists():
+            if not _last_pull_error:
+                _last_pull_error = "git pull blocked: .git/index.lock exists"
+            logger.warning("Vault auto-pull skipped (%s)", _last_pull_error)
+            return
+        if attempt >= _PULL_MAX_ATTEMPTS:
+            sparse_extra_pending = False
+            sparse_extra_used = True
+        attempt += 1
+        try:
+            remaining = _PULL_MAX_SECONDS - (time.monotonic() - started)
+            result = subprocess.run(command, cwd=str(root), capture_output=True,
+                                    text=True, timeout=min(_PULL_TIMEOUT_SECONDS, max(1, remaining)))
+            if result.returncode == 0:
+                _last_pull_error = ""
+                try:
+                    metadata = subprocess.run(
+                        ["git", "log", "-1", "--format=%H %cI"], cwd=str(root),
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    if metadata.returncode == 0 and metadata.stdout.strip():
+                        _last_pull_success_commit, _last_pull_success_date = metadata.stdout.strip().split(" ", 1)
+                except Exception:
+                    pass
+                return
+            _last_pull_error = f"git pull rc={result.returncode}: {(result.stderr or result.stdout or '').strip()[:200]}"
+        except subprocess.TimeoutExpired:
+            _last_pull_error = f"git pull timed out after {_PULL_TIMEOUT_SECONDS}s"
+        except Exception as exc:
+            _last_pull_error = f"pull exception: {exc}"
+        # Preserve the pre-existing sparse re-init recovery: a failed pull
+        # gets another attempt when sparse configuration was repaired.
+        sparse_reinitialized = _ensure_sparse_checkout(root)
+        sparse_extra_pending = (
+            attempt == _PULL_MAX_ATTEMPTS
+            and not sparse_extra_used
+            and sparse_reinitialized
+        )
+        if sparse_extra_pending:
+            logger.warning("Vault auto-pull sparse checkout reinitialized; retrying")
+        if attempt < _PULL_MAX_ATTEMPTS or sparse_extra_pending:
+            delay = min(_PULL_BACKOFF_SECONDS * (2 ** (attempt - 1)), 8)
+            remaining = _PULL_MAX_SECONDS - (time.monotonic() - started)
+            if remaining <= 0:
+                return
+            delay = min(delay, remaining)
+            logger.warning("Vault auto-pull attempt %d/%d failed (%s); retrying in %ss", attempt, _PULL_MAX_ATTEMPTS, _last_pull_error, delay)
+            time.sleep(delay)
+    logger.warning("Vault auto-pull exhausted %d attempts (%s)", attempt, _last_pull_error)
+
+
 def _maybe_pull_vault(root: Path) -> None:
     """Throttled git pull --ff-only on the vault repo, best-effort."""
     global _last_pull_ts, _last_pull_error
+    global _last_pull_success_commit, _last_pull_success_date
     now = time.monotonic()
     if now - _last_pull_ts < _PULL_INTERVAL:
         return
     _last_pull_ts = now
     _last_pull_error = ""
     _ensure_sparse_checkout(root)
-    try:
-        result = subprocess.run(
-            ["git", "pull", "--ff-only", "origin", "main"],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if result.returncode == 0:
-            if result.stdout.strip():
-                logger.info("Vault auto-pull: %s", result.stdout.strip()[:200])
-        else:
-            _last_pull_error = (
-                f"git pull rc={result.returncode}: "
-                f"{(result.stderr or result.stdout or '')[:200]}"
-            )
-            logger.warning("Vault auto-pull failed (%s)", _last_pull_error)
-            # Sparse-init may have just changed the checkout config — retry
-            # once so a mere config fix is picked up in the same request.
-            if _ensure_sparse_checkout(root):
-                retry = subprocess.run(
-                    ["git", "pull", "--ff-only", "origin", "main"],
-                    cwd=str(root), capture_output=True, text=True, timeout=30,
-                )
-                if retry.returncode == 0:
-                    _last_pull_error = ""
-                    logger.info(
-                        "Vault auto-pull succeeded after sparse re-init")
-                else:
-                    _last_pull_error = (
-                        f"git pull rc={retry.returncode} after sparse re-init: "
-                        f"{(retry.stderr or retry.stdout or '')[:200]}")
-                    logger.warning("Vault auto-pull failed after sparse "
-                                   "re-init (%s)", _last_pull_error)
-    except Exception as exc:
-        _last_pull_error = f"pull exception: {exc}"
-        logger.warning("Vault auto-pull exception: %s", exc)
-
-
+    _pull_vault_with_retries(root)
+    return
 # ── LINE reply API ─────────────────────────────────────────────────────────
 
 async def reply_message(access_token: str, reply_token: str, text: str) -> bool:
@@ -2139,6 +2178,9 @@ def _vault_diagnostics(cfg: dict) -> dict:
         "registry_entry_count": entry_count,
         "vault_git_commit": commit,
         "vault_git_commit_date": commit_date,
+        "vault_last_successful_commit": _last_pull_success_commit or commit,
+        "vault_last_successful_commit_date": _last_pull_success_date or commit_date,
+        "vault_sync_status": "failed" if _last_pull_error else "ok",
         "vault_sync_error": _last_pull_error or None,
     }
 
@@ -2170,6 +2212,9 @@ def _vault_status_text(cfg: dict) -> str:
         f"版本：{commit}\n"
         f"更新時間：{commit_date}"
     )
+    last_success = diag.get("vault_last_successful_commit")
+    if last_success:
+        text += f"\n最後成功同步：{last_success}"
     if sync_err:
         text += f"\n⚠️ 同步失敗：{sync_err[:120]}"
     return text
