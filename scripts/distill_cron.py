@@ -39,6 +39,8 @@ import time
 import json
 import fcntl
 import re
+import hashlib
+import tempfile
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -66,42 +68,60 @@ class LegacySidecar:
 
     def __init__(self, path: Path):
         self.path = path
+        self.lock_path = path.with_name(path.name + ".lock")
         self.data: dict = {}
 
     def load(self) -> None:
-        if not self.path.exists():
-            self.data = {}
-            return
-        raw = self.path.read_text(encoding="utf-8")
-        if not raw.strip():
-            self.data = {}
-            return
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise DistillRoundStopped("budget sidecar state corrupted: invalid JSON") from exc
-        if not isinstance(parsed, dict):
-            raise DistillRoundStopped("budget sidecar state corrupted: expected JSON object")
-        self.data = parsed
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                if not self.path.exists():
+                    self.data = {}
+                    return
+                raw = self.path.read_text(encoding="utf-8")
+                if not raw.strip():
+                    self.data = {}
+                    return
+                try:
+                    parsed = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    raise DistillRoundStopped("budget sidecar state corrupted: invalid JSON") from exc
+                if not isinstance(parsed, dict):
+                    raise DistillRoundStopped("budget sidecar state corrupted: expected JSON object")
+                self.data = parsed
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(self.data, fh, ensure_ascii=False, indent=2)
-                fh.flush()
-                os.fsync(fh.fileno())
-        except Exception:
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            temp_path = None
             try:
-                os.close(fd)
-            except OSError:
-                pass
-            raise
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=self.path.parent,
+                    prefix=f".{self.path.name}.", delete=False,
+                ) as temp:
+                    temp_path = Path(temp.name)
+                    os.fchmod(temp.fileno(), 0o600)
+                    json.dump(self.data, temp, ensure_ascii=False, indent=2)
+                    temp.flush()
+                    os.fsync(temp.fileno())
+                os.replace(temp_path, self.path)
+                os.chmod(self.path, 0o600)
+            finally:
+                if temp_path and temp_path.exists():
+                    temp_path.unlink()
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
     def key(self, path: Path, vault_root: Path) -> str:
-        return path.relative_to(vault_root).as_posix()
+        vault_id = hashlib.sha256(str(vault_root.resolve()).encode("utf-8")).hexdigest()[:16]
+        return f"{vault_id}:{path.relative_to(vault_root).as_posix()}"
 
 
 class DistillBudget:
@@ -218,6 +238,7 @@ def _legacy_candidates(wiki_path: Path, vault_root: Path, sidecar: LegacySidecar
             if previous.get("source_hash") == current:
                 continue
             candidate = preview_distillation(path, call_llm=False, legacy_source_hash=previous.get("source_hash"))
+            candidate.legacy_source_hash = previous.get("source_hash")
             if candidate.triggered:
                 candidates.append(candidate)
     return candidates
@@ -313,11 +334,15 @@ def run_distill(
     logger.info("Scanning for distillation candidates...")
     candidates = scan_for_candidates(wiki_path, call_llm=False)
     if not dry_run:
-        candidates.extend(_legacy_candidates(
-            wiki_path, vault_root, sidecar, preview_distillation,
-            _parse_frontmatter, distillation_source_hash,
-        ))
-        sidecar.save()
+        try:
+            candidates.extend(_legacy_candidates(
+                wiki_path, vault_root, sidecar, preview_distillation,
+                _parse_frontmatter, distillation_source_hash,
+            ))
+            sidecar.save()
+        except DistillRoundStopped as exc:
+            logger.error("Stopping Phase C round: %s", exc)
+            return {"status": "stopped", "exit_code": 75, "message": str(exc), "pages_distilled": 0}
     logger.info(f"Found {len(candidates)} pages that trigger distillation.")
 
     if not candidates:
@@ -338,7 +363,8 @@ def run_distill(
     for candidate in candidates:
         try:
             p = preview_distillation(candidate.path, call_llm=True,
-                                     route_kwargs={"attempt_callback": budget.consume_attempt})
+                                     route_kwargs={"attempt_callback": budget.consume_attempt},
+                                     legacy_source_hash=candidate.legacy_source_hash)
         except Exception as e:
             if _is_http_402(e):
                 logger.error("HTTP 402 received; stopping entire Phase C round immediately")

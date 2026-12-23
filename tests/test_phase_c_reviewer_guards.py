@@ -28,6 +28,16 @@ class PaymentRequired(Exception):
 
 
 class PhaseCReviewerGuards(unittest.TestCase):
+    def setUp(self):
+        self._isolated = tempfile.TemporaryDirectory()
+        self._budget_env = patch.dict(
+            os.environ,
+            {"PERSONALKM_PHASE_C_BUDGET_FILE": str(Path(self._isolated.name) / "budget.json")},
+        )
+        self._budget_env.start()
+        self.addCleanup(self._budget_env.stop)
+        self.addCleanup(self._isolated.cleanup)
+
     def _config(self):
         return {
             "providers": {"a": {"kind": "fake"}, "b": {"kind": "fake"}},
@@ -91,11 +101,41 @@ class PhaseCReviewerGuards(unittest.TestCase):
                 page.write_text("---\ntitle: X\ncreated: 2026-01-01\n---\n\n### C (2026-07-01)\n", encoding="utf-8")
                 state = root / "budget.json"
                 state.write_text(payload, encoding="utf-8")
-                with patch.dict("os.environ", {"PERSONALKM_PHASE_C_BUDGET_FILE": str(state)}), patch("personalkm.propagate.distill.route") as route:
+                with patch.dict("os.environ", {"PERSONALKM_PHASE_C_BUDGET_FILE": str(state)}), patch("personalkm.propagate.distill.route") as route, patch("personalkm.gitstate.ensure_clean_git_state", return_value=None), patch("scripts.distill_cron.run_git"):
                     result = run_distill(root, limit=1, dry_run=True)
                 self.assertEqual(result["status"], "stopped")
                 route.assert_not_called()
                 self.assertEqual(state.read_text(), payload)
+
+    def test_corrupt_sidecar_states_fail_closed_without_llm(self):
+        from scripts.distill_cron import run_distill
+        for payload in ("{broken", "[]"):
+            with tempfile.TemporaryDirectory() as td:
+                root, state = Path(td) / "vault", Path(td) / "state" / "budget.json"
+                page = root / "wiki" / "entities" / "x.md"
+                page.parent.mkdir(parents=True)
+                page.write_text("---\ntitle: X\ncreated: 2026-01-01\n---\n\n### C (2026-07-01)\n", encoding="utf-8")
+                state.parent.mkdir(parents=True)
+                sidecar = state.with_name("phase_c_distill_sidecar.json")
+                sidecar.write_text(payload, encoding="utf-8")
+                with patch.dict("os.environ", {"PERSONALKM_PHASE_C_BUDGET_FILE": str(state)}), patch("personalkm.propagate.distill.route") as route, patch("personalkm.gitstate.ensure_clean_git_state", return_value=None), patch("scripts.distill_cron.run_git"):
+                    result = run_distill(root, limit=1, dry_run=False)
+                self.assertEqual(result["exit_code"], 75)
+                route.assert_not_called()
+                self.assertEqual(sidecar.read_text(), payload)
+        with tempfile.TemporaryDirectory() as td:
+            from scripts.distill_cron import LegacySidecar
+            root, state = Path(td) / "vault", Path(td) / "state" / "budget.json"
+            page = root / "wiki" / "entities" / "x.md"
+            page.parent.mkdir(parents=True)
+            page.write_text("---\ntitle: X\ncreated: 2026-01-01\nlast_distilled: 2026-12-20\ncaptures_count: 1\n---\n\n### C (2026-07-01)\n", encoding="utf-8")
+            state.parent.mkdir(parents=True)
+            sidecar = LegacySidecar(state.with_name("phase_c_distill_sidecar.json"))
+            sidecar.path.write_text(json.dumps({sidecar.key(page, root): []}), encoding="utf-8")
+            with patch.dict("os.environ", {"PERSONALKM_PHASE_C_BUDGET_FILE": str(state)}), patch("personalkm.propagate.distill.route") as route, patch("personalkm.gitstate.ensure_clean_git_state", return_value=None), patch("scripts.distill_cron.run_git"):
+                result = run_distill(root, limit=1, dry_run=False)
+            self.assertEqual(result["exit_code"], 75)
+            route.assert_not_called()
 
     def test_empty_and_missing_budget_are_valid_and_created_0600(self):
         from scripts.distill_cron import DistillBudget
@@ -118,21 +158,61 @@ class PhaseCReviewerGuards(unittest.TestCase):
             data = json.loads(state.read_text())
             self.assertEqual(data[next(iter(data))]["attempts"], 20)
 
+    def test_sidecar_atomic_write_preserves_original_on_replace_failure(self):
+        from scripts.distill_cron import LegacySidecar
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "sidecar.json"
+            path.write_text('{"old": 1}', encoding="utf-8")
+            sidecar = LegacySidecar(path)
+            sidecar.data = {"new": 2}
+            with patch("scripts.distill_cron.os.replace", side_effect=OSError("injected")):
+                with self.assertRaises(OSError):
+                    sidecar.save()
+            self.assertEqual(path.read_text(encoding="utf-8"), '{"old": 1}')
+
     def test_sidecar_is_external_and_0600(self):
         from scripts.distill_cron import run_distill
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root, state = Path(td) / "vault", Path(td) / "state" / "budget.json"
             page = root / "wiki" / "entities" / "old.md"
             page.parent.mkdir(parents=True)
             page.write_text("---\ntitle: Old\ncreated: 2026-01-01\nlast_distilled: 2026-12-20\ncaptures_count: 1\n---\n\n### C (2026-07-01)\n", encoding="utf-8")
-            state = root / "budget.json"
             with patch.dict("os.environ", {"PERSONALKM_PHASE_C_BUDGET_FILE": str(state)}), patch("scripts.distill_cron.run_git"), patch("personalkm.gitstate.ensure_clean_git_state", return_value=None):
                 result = run_distill(root, limit=1, dry_run=False)
-            sidecar = root / "phase_c_distill_sidecar.json"
+            sidecar = state.with_name("phase_c_distill_sidecar.json")
             self.assertEqual(result["pages_distilled"], 0)
             self.assertTrue(sidecar.exists())
             self.assertEqual(stat.S_IMODE(sidecar.stat().st_mode), 0o600)
-            self.assertFalse((page.parent / ".runtime").exists())
+            self.assertFalse(sidecar.is_relative_to(root))
+
+    def test_same_relative_page_in_two_vaults_has_distinct_sidecar_keys(self):
+        from scripts.distill_cron import LegacySidecar
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            a, b = root / "a", root / "b"
+            sidecar = LegacySidecar(root / "sidecar.json")
+            key_a = sidecar.key(a / "wiki/entities/x.md", a)
+            key_b = sidecar.key(b / "wiki/entities/x.md", b)
+            self.assertNotEqual(key_a, key_b)
+
+    def test_legacy_changed_page_is_distilled_once_then_hash_skips(self):
+        from scripts.distill_cron import run_distill
+        with tempfile.TemporaryDirectory() as td:
+            root, state = Path(td) / "vault", Path(td) / "state" / "budget.json"
+            page = root / "wiki" / "entities" / "old.md"
+            page.parent.mkdir(parents=True)
+            page.write_text("---\ntitle: Old\ncreated: 2026-01-01\nlast_distilled: 2026-12-20\ncaptures_count: 1\n---\n\n### C (2026-07-01)\nold\n", encoding="utf-8")
+            with patch.dict("os.environ", {"PERSONALKM_PHASE_C_BUDGET_FILE": str(state)}), patch("scripts.distill_cron.run_git"), patch("personalkm.gitstate.ensure_clean_git_state", return_value=None):
+                run_distill(root, limit=1, dry_run=False)
+                page.write_text(page.read_text(encoding="utf-8") + "\nchanged\n", encoding="utf-8")
+                with patch("personalkm.propagate.distill.route", return_value={"summary": "new", "key_facts": []}) as route:
+                    result = run_distill(root, limit=1, dry_run=False)
+                    self.assertEqual(route.call_count, 1)
+                self.assertEqual(result["pages_distilled"], 1)
+                self.assertIn("distill_source_hash:", page.read_text(encoding="utf-8"))
+                with patch("personalkm.propagate.distill.route") as route:
+                    run_distill(root, limit=1, dry_run=False)
+                    route.assert_not_called()
 
     def test_2900_legacy_pages_two_runs_keep_vault_clean(self):
         from scripts.distill_cron import run_distill

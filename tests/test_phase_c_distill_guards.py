@@ -1,5 +1,6 @@
 """Formal unittest guardrails for the Phase C cost controls."""
 import json
+import os
 import tempfile
 import unittest
 from datetime import datetime
@@ -18,6 +19,16 @@ def _page(root: Path, name: str, captures: int = 5) -> Path:
 
 
 class PhaseCDistillGuards(unittest.TestCase):
+    def setUp(self):
+        self._isolated = tempfile.TemporaryDirectory()
+        self._budget_env = patch.dict(
+            os.environ,
+            {"PERSONALKM_PHASE_C_BUDGET_FILE": str(Path(self._isolated.name) / "budget.json")},
+        )
+        self._budget_env.start()
+        self.addCleanup(self._budget_env.stop)
+        self.addCleanup(self._isolated.cleanup)
+
     def test_hash_skips_second_day_without_new_source(self):
         with tempfile.TemporaryDirectory() as td:
             page = _page(Path(td), "same")
@@ -71,7 +82,8 @@ class PhaseCDistillGuards(unittest.TestCase):
 
     def test_default_budget_path_is_outside_vault(self):
         from scripts.distill_cron import default_budget_path
-        self.assertNotIn("Personalkm-vault", str(default_budget_path()))
+        with patch.dict(os.environ, {}, clear=True), patch("scripts.distill_cron.Path.home", side_effect=AssertionError("home path touched")):
+            self.assertRaises(AssertionError, default_budget_path)
 
     def test_round_limiter_counts_retry_attempts_and_budget_state(self):
         with tempfile.TemporaryDirectory() as td:

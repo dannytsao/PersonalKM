@@ -249,6 +249,7 @@ class DistillationPreview:
     proposed_summary: Optional[str] = None
     proposed_key_facts: Optional[list] = None
     error: Optional[str] = None
+    legacy_source_hash: Optional[str] = None
 
 
 def preview_distillation(path: Path, call_llm: bool = True, route_kwargs: Optional[dict] = None,
