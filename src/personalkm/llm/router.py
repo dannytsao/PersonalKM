@@ -108,7 +108,7 @@ def route(
         provider = _provider(provider_name)
         for attempt in range(1, max_retries + 1):
             if attempt_callback is not None:
-                attempt_callback()
+                attempt_callback(provider_name)
             try:
                 comp: Completion = provider.complete(
                     model, prompt, system=system, images=images,

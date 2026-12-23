@@ -150,9 +150,21 @@ def _parse_frontmatter(content: str) -> tuple[dict, str]:
 
 
 def distillation_source(body: str) -> str:
-    """Return stable source text for change detection across fold-preserve writes."""
+    """Return capture source text, excluding the generated summary section.
+
+    Fold-preserve distillation places prior captures inside ``<details>`` and
+    later captures may be appended outside it. Both regions therefore belong
+    in the hash; only the generated ``## 濃縮摘要`` prefix is excluded.
+    """
     details = re.search(r"<details>\s*<summary>.*?</summary>\s*(.*?)\s*</details>", body, re.DOTALL)
-    return details.group(1).strip() if details else body.strip()
+    if not details:
+        return body.strip()
+    prefix = body[:details.start()]
+    summary = re.search(r"^## 濃縮摘要[（(].*?$", prefix, re.MULTILINE)
+    if summary:
+        prefix = prefix[:summary.start()]
+    suffix = body[details.end():]
+    return f"{prefix}\n{details.group(1)}\n{suffix}".strip()
 
 
 def distillation_source_hash(body: str) -> str:
@@ -182,7 +194,12 @@ def check_trigger(fm: dict, body: str, today: Optional[date] = None) -> Distilla
     # no hash is considered processed. This avoids a one-time full-vault rerun;
     # newly-written pages carry a hash and can detect source changes precisely.
     if fm.get("distill_source_hash") is None and fm.get("last_distilled"):
-        return DistillationCheck(False, "legacy page already distilled; awaiting new captures", captures_count, 0)
+        try:
+            previous_count = int(str(fm.get("captures_count", "0")))
+        except ValueError:
+            previous_count = 0
+        if not previous_count or captures_count <= previous_count:
+            return DistillationCheck(False, "legacy page needs hash migration", captures_count, 0)
     if captures_count >= CAPTURES_THRESHOLD:
         return DistillationCheck(
             True, f"captures_count {captures_count} >= {CAPTURES_THRESHOLD}",
@@ -234,6 +251,17 @@ class DistillationPreview:
     error: Optional[str] = None
 
 
+def migrate_legacy_hash(path: Path) -> bool:
+    """Persist a source hash for an old distilled page without invoking LLM."""
+    content = path.read_text(encoding="utf-8")
+    fm_text, body = split_frontmatter(content)
+    if fm_text is None or "last_distilled:" not in fm_text or "distill_source_hash:" in fm_text:
+        return False
+    new_fm = _set_field(fm_text, "distill_source_hash", distillation_source_hash(body))
+    path.write_text(join_frontmatter(new_fm, body), encoding="utf-8")
+    return True
+
+
 def preview_distillation(path: Path, call_llm: bool = True, route_kwargs: Optional[dict] = None) -> DistillationPreview:
     """Compute whether *path* would trigger distillation, and preview the
     LLM's proposed summary. Never writes anything back to *path*."""
@@ -265,7 +293,7 @@ def preview_distillation(path: Path, call_llm: bool = True, route_kwargs: Option
     return preview
 
 
-def scan_for_candidates(wiki_path: Path, call_llm: bool = True) -> list[DistillationPreview]:
+def scan_for_candidates(wiki_path: Path, call_llm: bool = True, migrate_legacy: bool = False) -> list[DistillationPreview]:
     """Scan wiki/entities/ + wiki/concepts/ for pages that trigger distillation."""
     previews = []
     for subdir in ("entities", "concepts"):
@@ -277,6 +305,8 @@ def scan_for_candidates(wiki_path: Path, call_llm: bool = True) -> list[Distilla
                 preview = preview_distillation(fpath, call_llm=call_llm)
             except FileNotFoundError:
                 continue
+            if migrate_legacy and not preview.triggered and preview.reason == "legacy page needs hash migration":
+                migrate_legacy_hash(fpath)
             if preview.triggered:
                 previews.append(preview)
     return previews

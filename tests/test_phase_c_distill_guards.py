@@ -2,6 +2,7 @@
 import json
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,6 +26,52 @@ class PhaseCDistillGuards(unittest.TestCase):
             second = distill.preview_distillation(page, call_llm=False)
             self.assertFalse(second.triggered)
             self.assertIn("unchanged", second.reason)
+
+    def test_capture_added_outside_fold_triggers_again(self):
+        with tempfile.TemporaryDirectory() as td:
+            page = _page(Path(td), "same")
+            first = distill.DistillationPreview(page, "same", True, "trigger", 5, "ok", [])
+            self.assertTrue(distill.apply_distillation(page, first))
+            page.write_text(page.read_text(encoding="utf-8") + "\n### New (2026-07-06)\nnew source\n", encoding="utf-8")
+            second = distill.preview_distillation(page, call_llm=False)
+            self.assertTrue(second.triggered)
+
+    def test_shared_budget_is_capped_across_vaults(self):
+        with tempfile.TemporaryDirectory() as td:
+            from scripts.distill_cron import DistillBudget
+            state = Path(td) / "shared.json"
+            a = DistillBudget(state, round_limit=50)
+            b = DistillBudget(state, round_limit=50)
+            for i in range(50):
+                (a if i % 2 else b).consume_attempt("deepseek")
+            with self.assertRaises(RuntimeError):
+                a.consume_attempt("deepseek")
+
+    def test_ollama_attempt_does_not_consume_cloud_daily_budget(self):
+        with tempfile.TemporaryDirectory() as td:
+            from scripts.distill_cron import DistillBudget
+            state = Path(td) / "shared.json"
+            budget = DistillBudget(state, round_limit=100)
+            for _ in range(50):
+                budget.consume_attempt("ollama")
+            budget.consume_attempt("deepseek")
+            self.assertEqual(json.loads(state.read_text())[next(iter(json.loads(state.read_text())))]["attempts"], 1)
+
+    def test_budget_resets_at_asia_taipei_midnight(self):
+        with tempfile.TemporaryDirectory() as td:
+            from scripts.distill_cron import DistillBudget
+            state = Path(td) / "shared.json"
+            now = [datetime(2026, 12, 23, 23, 59)]
+            budget = DistillBudget(state, round_limit=100, now_fn=lambda: now[0])
+            budget.consume_attempt("deepseek")
+            now[0] = datetime(2026, 12, 24, 0, 0)
+            budget.consume_attempt("deepseek")
+            data = json.loads(state.read_text())
+            self.assertEqual(sorted(data), ["2026-12-23", "2026-12-24"])
+
+    def test_default_budget_path_is_outside_vault(self):
+        from scripts.distill_cron import default_budget_path
+        self.assertNotIn("Personalkm-vault", str(default_budget_path()))
 
     def test_round_limiter_counts_retry_attempts_and_budget_state(self):
         with tempfile.TemporaryDirectory() as td:
@@ -64,8 +111,10 @@ class PhaseCDistillGuards(unittest.TestCase):
                  patch("scripts.distill_cron.run_git"), \
                  patch("personalkm.gitstate.ensure_clean_git_state", return_value=None):
                 from scripts.distill_cron import run_distill
-                run_distill(root, limit=50, dry_run=True)
+                result = run_distill(root, limit=50, dry_run=True)
             self.assertEqual(len(calls), 1)
+            self.assertEqual(result["status"], "stopped")
+            self.assertEqual(result["exit_code"], 75)
 
     def test_limit_is_applied_before_llm_calls_for_2900_candidates(self):
         with tempfile.TemporaryDirectory() as td:
@@ -80,6 +129,19 @@ class PhaseCDistillGuards(unittest.TestCase):
                 result = run_distill(root, limit=50, dry_run=True)
             self.assertEqual(len(calls), 50)
             self.assertEqual(result["status"], "success")
+
+    def test_2900_legacy_pages_migrate_hash_without_llm(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for i in range(2900):
+                page = _page(root, f"old{i}")
+                page.write_text(page.read_text(encoding="utf-8").replace(
+                    "created: 2026-06-01", "created: 2026-06-01\nlast_distilled: 2026-12-20\ncaptures_count: 5"
+                ), encoding="utf-8")
+            with patch("personalkm.propagate.distill.route") as route:
+                candidates = distill.scan_for_candidates(root / "wiki", call_llm=False, migrate_legacy=True)
+            route.assert_not_called()
+            self.assertEqual(candidates, [])
 
     def test_second_run_has_no_new_calls_after_successful_write(self):
         with tempfile.TemporaryDirectory() as td:

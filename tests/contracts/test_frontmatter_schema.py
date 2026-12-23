@@ -15,6 +15,7 @@ shape (stub/platform/worker_status/...) and are not covered by this contract
 yet — tracked as a separate follow-up, not solved here.
 """
 import re
+import unittest
 from pathlib import Path
 
 import yaml
@@ -99,3 +100,16 @@ def test_stub_fixtures_conform():
         assert not missing, f"{p.name}: missing required stub fields {missing}"
         unknown = fm.keys() - STUB_REQUIRED - STUB_OPTIONAL
         assert not unknown, f"{p.name}: unknown fields {unknown} (update contract?)"
+
+
+class FrontmatterSchemaUnittest(unittest.TestCase):
+    """Expose the contract to unittest discovery used by offline CI."""
+
+    def test_raw_contract(self):
+        test_raw_fixtures_have_no_frontmatter()
+
+    def test_wiki_contract(self):
+        test_wiki_fixtures_conform()
+
+    def test_stub_contract(self):
+        test_stub_fixtures_conform()
