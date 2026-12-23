@@ -594,10 +594,15 @@ def _pull_vault_with_retries(root: Path) -> None:
             _last_pull_error = f"pull exception: {exc}"
         # Preserve the pre-existing sparse re-init recovery: a failed pull
         # gets another attempt when sparse configuration was repaired.
-        if _ensure_sparse_checkout(root) and not sparse_extra_used:
-            sparse_extra_pending = True
+        sparse_reinitialized = _ensure_sparse_checkout(root)
+        sparse_extra_pending = (
+            attempt == _PULL_MAX_ATTEMPTS
+            and not sparse_extra_used
+            and sparse_reinitialized
+        )
+        if sparse_extra_pending:
             logger.warning("Vault auto-pull sparse checkout reinitialized; retrying")
-        if attempt < _PULL_MAX_ATTEMPTS or sparse_extra_used:
+        if attempt < _PULL_MAX_ATTEMPTS or sparse_extra_pending:
             delay = min(_PULL_BACKOFF_SECONDS * (2 ** (attempt - 1)), 8)
             remaining = _PULL_MAX_SECONDS - (time.monotonic() - started)
             if remaining <= 0:
