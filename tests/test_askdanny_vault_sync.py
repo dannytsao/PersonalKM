@@ -81,27 +81,33 @@ class VaultSyncTests(unittest.TestCase):
     def test_sparse_extra_final_failure_does_not_sleep_again(self):
         sparse = patch.object(line_bot, "_ensure_sparse_checkout", side_effect=[False, False, False, True, False])
         pulls = []
+        events = []
         def fake_run(command, **kwargs):
             if command[1] == "pull":
                 pulls.append(command)
+                events.append("pull")
                 return subprocess.CompletedProcess(command, 1, "", "failed")
             return subprocess.CompletedProcess(command, 0, "", "")
-        with sparse, patch.object(line_bot, "_PULL_BACKOFF_SECONDS", 2), patch.object(line_bot.time, "sleep") as sleep, patch.object(line_bot.subprocess, "run", side_effect=fake_run):
+        with sparse, patch.object(line_bot, "_PULL_BACKOFF_SECONDS", 2), patch.object(line_bot.time, "sleep", side_effect=lambda seconds: events.append(f"sleep:{seconds}")) as sleep, patch.object(line_bot.subprocess, "run", side_effect=fake_run):
             line_bot._maybe_pull_vault(self.root)
         self.assertEqual(len(pulls), 4)
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 4, 8])
+        self.assertEqual(events, ["pull", "sleep:2", "pull", "sleep:4", "pull", "sleep:8", "pull"])
 
     def test_sparse_reinit_on_first_failure_does_not_stick(self):
         sparse = patch.object(line_bot, "_ensure_sparse_checkout", side_effect=[False, True, False, False, False])
         pulls = []
+        events = []
         def fake_run(command, **kwargs):
             if command[1] == "pull":
                 pulls.append(command)
+                events.append("pull")
                 return subprocess.CompletedProcess(command, 1, "", "failed")
             return subprocess.CompletedProcess(command, 0, "", "")
-        with sparse, patch.object(line_bot.subprocess, "run", side_effect=fake_run):
+        with sparse, patch.object(line_bot.time, "sleep", side_effect=lambda seconds: events.append(f"sleep:{seconds}")), patch.object(line_bot.subprocess, "run", side_effect=fake_run):
             line_bot._maybe_pull_vault(self.root)
         self.assertEqual(len(pulls), 3)
+        self.assertEqual(events, ["pull", "sleep:0", "pull", "sleep:0", "pull"])
 
     def test_pull_exception_is_swallowed(self):
         with patch.object(line_bot.subprocess, "run", side_effect=UnicodeDecodeError("utf-8", b"x", 0, 1, "bad")):
