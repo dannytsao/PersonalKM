@@ -25,7 +25,7 @@ import yaml
 
 from . import usage
 from . import alerts
-from .base import Completion, LLMError, Provider, parse_json_strict
+from .base import Completion, LLMError, PaymentRequiredError, Provider, parse_json_strict
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +75,7 @@ def route(
     system: str | None = None,
     expect_json: bool = False,
     images: list[bytes] | None = None,
+    attempt_callback=None,
 ):
     """Run `prompt` through the model chain configured for `stage`.
 
@@ -106,6 +107,8 @@ def route(
 
         provider = _provider(provider_name)
         for attempt in range(1, max_retries + 1):
+            if attempt_callback is not None:
+                attempt_callback()
             try:
                 comp: Completion = provider.complete(
                     model, prompt, system=system, images=images,
@@ -116,10 +119,17 @@ def route(
                 if expect_json or stage_cfg.get("json_only"):
                     return parse_json_strict(comp.text)
                 return comp
+            except PaymentRequiredError:
+                raise
             except LLMError as e:  # unparseable JSON — retry same model once
                 log.warning("[%s] %s attempt %d: %s", stage, candidate, attempt, e)
                 errors.append(f"{candidate}#{attempt}: {e}")
             except Exception as e:  # transport/provider failure
+                status_code = getattr(e, "status_code", None)
+                response = getattr(e, "response", None)
+                status_code = status_code or getattr(response, "status_code", None)
+                if status_code == 402:
+                    raise PaymentRequiredError("HTTP 402 payment required") from e
                 log.warning("[%s] %s attempt %d failed: %s", stage, candidate, attempt, e)
                 errors.append(f"{candidate}#{attempt}: {e}")
 

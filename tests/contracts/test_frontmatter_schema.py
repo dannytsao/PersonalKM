@@ -36,7 +36,13 @@ WIKI_REQUIRED = {"title", "created", "updated", "type", "sources", "confidence"}
 # contested/contradictions: structurally supported by
 # ingestion_wiki_helpers.build_frontmatter's key_order but nothing populates
 # them yet — reserved, not yet in active use.
-WIKI_OPTIONAL = {"topic", "tags", "canonical", "contested", "contradictions"}
+WIKI_OPTIONAL = {
+    "topic", "tags", "canonical", "contested", "contradictions",
+    # Phase C idempotence/provenance fields. They are optional because older
+    # pages predate the guard and are migrated lazily without a full rerun.
+    "last_distilled", "distill_count", "captures_count", "active_captures",
+    "distill_source_hash",
+}
 
 # Stub pages (personalkm.resolve.runner._create_stub).
 # Every stub must have these fields regardless of platform.

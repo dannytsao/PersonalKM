@@ -20,6 +20,10 @@ class LLMError(RuntimeError):
     """
 
 
+class PaymentRequiredError(LLMError):
+    """Provider rejected the request because payment/quota is required."""
+
+
 @dataclass
 class Completion:
     text: str

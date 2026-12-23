@@ -36,6 +36,9 @@ import logging
 import os
 import sys
 import time
+import json
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 logging.basicConfig(
@@ -43,6 +46,66 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger("phase_c")
+
+
+class DistillRoundStopped(RuntimeError):
+    """Normal stop signal for a 402 or exhausted Phase C budget."""
+
+
+class DistillBudget:
+    """Cross-process daily cost estimate plus per-run attempt limiter.
+
+    Cloud distillation is conservatively estimated at $0.01 per provider
+    attempt (including retries), so 50 attempts is the $0.50 daily ceiling.
+    The JSON state is keyed by Asia/Taipei calendar date and written before
+    each attempt, making concurrent/next-process runs observe the same cap.
+    """
+
+    def __init__(self, state_path: Path, *, daily_usd: float = 0.5,
+                 usd_per_attempt: float = 0.01, round_limit: int = 50):
+        self.state_path = state_path
+        self.daily_usd = daily_usd
+        self.usd_per_attempt = usd_per_attempt
+        self.round_limit = round_limit
+        self.round_attempts = 0
+
+    def _today(self) -> str:
+        return datetime.now(ZoneInfo("Asia/Taipei")).date().isoformat()
+
+    def _load(self) -> dict:
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}
+
+    def _save(self, data: dict) -> None:
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self.state_path)
+
+    def consume_attempt(self) -> None:
+        if self.round_attempts >= self.round_limit:
+            raise DistillRoundStopped(f"round attempt limit reached ({self.round_limit})")
+        today = self._today()
+        data = self._load()
+        state = data.get(today, {"attempts": 0, "estimated_usd": 0.0})
+        spent = float(state.get("estimated_usd", 0.0))
+        if spent + self.usd_per_attempt > self.daily_usd + 1e-9:
+            raise DistillRoundStopped(f"daily cloud budget reached (${self.daily_usd:.2f})")
+        self.round_attempts += 1
+        state["attempts"] = int(state.get("attempts", 0)) + 1
+        state["estimated_usd"] = round(spent + self.usd_per_attempt, 6)
+        data[today] = state
+        self._save(data)
+
+
+def _is_http_402(exc: Exception) -> bool:
+    response = getattr(exc, "response", None)
+    return (getattr(exc, "status_code", None) == 402 or
+            getattr(response, "status_code", None) == 402 or
+            "HTTP 402" in str(exc))
 
 
 def run_git(args: list[str], cwd: Path) -> str:
@@ -115,29 +178,47 @@ def run_distill(
         except Exception as e:
             logger.warning(f"Git sync failed (continuing anyway): {e}")
 
-    # Step 2: Scan for candidates
+    # Step 2: Scan metadata only. No LLM calls happen until after limit.
     sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
     from personalkm.propagate.distill import scan_for_candidates, apply_distillation
 
     logger.info("Scanning for distillation candidates...")
-    previews = scan_for_candidates(wiki_path, call_llm=True)
-    logger.info(f"Found {len(previews)} pages that trigger distillation.")
+    candidates = scan_for_candidates(wiki_path, call_llm=False)
+    logger.info(f"Found {len(candidates)} pages that trigger distillation.")
 
-    if not previews:
+    if not candidates:
         logger.info("Nothing to distill — all caught up!")
         return {"status": "success", "pages_distilled": 0, "duration_seconds": time.time() - start_time}
 
-    # Step 3: Apply limit
-    if limit > 0 and len(previews) > limit:
-        logger.info(f"Limiting to {limit} pages (of {len(previews)} candidates)")
-        previews = previews[:limit]
+    # Step 3: Apply limit before any LLM call.
+    if limit > 0 and len(candidates) > limit:
+        logger.info(f"Limiting to {limit} pages (of {len(candidates)} candidates)")
+        candidates = candidates[:limit]
+
+    budget = DistillBudget(Path(os.getenv(
+        "PERSONALKM_PHASE_C_BUDGET_FILE",
+        str(vault_root / ".runtime" / "phase_c_distill_budget.json"),
+    )))
 
     # Step 4: Distill each page
     written = 0
     skipped = 0
     errors = 0
 
-    for p in previews:
+    for candidate in candidates:
+        try:
+            from personalkm.propagate.distill import preview_distillation
+            p = preview_distillation(candidate.path, call_llm=True,
+                                     route_kwargs={"attempt_callback": budget.consume_attempt})
+        except Exception as e:
+            if _is_http_402(e):
+                logger.error("HTTP 402 received; stopping entire Phase C round immediately")
+                break
+            if isinstance(e, DistillRoundStopped):
+                logger.warning("Stopping Phase C round: %s", e)
+                break
+            p = candidate
+            p.error = str(e)
         rel_path = p.path.relative_to(vault_root)
         logger.info(f"Processing: {rel_path} (captures={p.captures_count})")
 
