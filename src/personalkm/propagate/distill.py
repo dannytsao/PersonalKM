@@ -58,6 +58,10 @@ from typing import Optional
 from personalkm.frontmatter import join_frontmatter, split_frontmatter
 from personalkm.llm.router import route
 
+
+class DistillRoundStopped(RuntimeError):
+    """Phase C must stop the whole round when its budget is exhausted/unknown."""
+
 CAPTURES_THRESHOLD = 5
 MAX_AGE_DAYS = 30
 
@@ -281,6 +285,8 @@ def preview_distillation(path: Path, call_llm: bool = True, route_kwargs: Option
             key_facts = result.get("key_facts") or []
             preview.proposed_key_facts = attach_source_links(key_facts, body)
         except Exception as e:
+            if isinstance(e, DistillRoundStopped):
+                raise
             if getattr(e, "status_code", None) == 402 or "HTTP 402" in str(e) or "attempt limit" in str(e) or "daily cloud budget" in str(e):
                 raise
             preview.error = str(e)

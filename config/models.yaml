@@ -23,7 +23,17 @@ providers:
   deepseek:
     kind: openai_compat
     base_url: https://api.deepseek.com
+    base_url_env: DEEPSEEK_BASE_URL
     api_key_env: DEEPSEEK_API_KEY
+    model_env: DEEPSEEK_MODEL
+    usd_per_attempt: 0.01
+  # GLM is intentionally operator-configured; endpoint and model are not guessed.
+  glm:
+    kind: openai_compat
+    api_key_env: GLM_API_KEY
+    base_url_env: GLM_BASE_URL
+    model_env: GLM_MODEL
+    required_env: [GLM_API_KEY, GLM_BASE_URL, GLM_MODEL]
   groq:
     kind: openai_compat            # transcription only for now — see below
     base_url: https://api.groq.com/openai/v1
@@ -35,6 +45,7 @@ budgets:
   openai:   { daily_tokens: 200000 }
   claude:   { daily_tokens: 300000 }
   deepseek: { daily_tokens: 5000000 }  # safety cap only — pricing is cheap enough this shouldn't bind (raised 2026-11-21 for 482-note orphan restore batch)
+  glm:      { daily_tokens: 5000000 }  # GLM actual quota unverified; Weiwei must adjust per plan.
   ollama:   { daily_tokens: unlimited }
 
 defaults:

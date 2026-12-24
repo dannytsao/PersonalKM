@@ -25,7 +25,10 @@ import yaml
 
 from . import usage
 from . import alerts
-from .base import Completion, LLMError, PaymentRequiredError, Provider, parse_json_strict
+from .base import (
+    Completion, LLMError, PaymentRequiredError, Provider,
+    ProviderConfigurationError, parse_json_strict,
+)
 
 log = logging.getLogger(__name__)
 
@@ -35,6 +38,9 @@ CONFIG_PATH = Path(
         Path(__file__).resolve().parents[3] / "config" / "models.yaml",
     )
 )
+PROVIDER_ENV = "LLM_PROVIDER"
+DEFAULT_PROVIDER = "deepseek"
+SUPPORTED_ACTIVE_PROVIDERS = frozenset({"deepseek", "glm"})
 
 
 @lru_cache(maxsize=1)
@@ -54,8 +60,18 @@ def _provider(name: str) -> Provider:
         return OllamaProvider(name, base_url=cfg.get("base_url", "http://localhost:11434"))
     if kind == "openai_compat":
         from .openai_compat import OpenAICompatProvider
+        base_url_env = cfg.get("base_url_env")
+        env_base_url = os.environ.get(base_url_env, "") if base_url_env else ""
+        base_url = env_base_url.strip() or cfg.get("base_url")
+        required_env = cfg.get("required_env", [])
+        missing = [key for key in required_env if not os.environ.get(key, "").strip()]
+        if missing:
+            raise ProviderConfigurationError(
+                f"Provider {name!r} is selected but required environment variables "
+                f"are missing: {', '.join(missing)}"
+            )
         return OpenAICompatProvider(
-            name, api_key_env=cfg["api_key_env"], base_url=cfg.get("base_url")
+            name, api_key_env=cfg["api_key_env"], base_url=base_url
         )
     if kind == "gemini":
         from .gemini import GeminiProvider
@@ -66,6 +82,40 @@ def _provider(name: str) -> Provider:
 def _candidates(stage: str) -> list[str]:
     s = _config()["stages"][stage]
     return [s["primary"], *s.get("fallback", [])]
+
+
+def _active_provider() -> str:
+    selected = os.environ.get(PROVIDER_ENV, DEFAULT_PROVIDER).strip().lower()
+    if selected not in SUPPORTED_ACTIVE_PROVIDERS:
+        raise ProviderConfigurationError(
+            f"{PROVIDER_ENV} must be one of: {', '.join(sorted(SUPPORTED_ACTIVE_PROVIDERS))}; "
+            f"got {selected!r}"
+        )
+    return selected
+
+
+def _resolve_candidate(candidate: str, selected: str) -> str:
+    provider_name, model = candidate.split("/", 1)
+    if provider_name != "deepseek":
+        return candidate
+    cfg = _config()["providers"].get(selected)
+    if cfg is None:
+        raise ProviderConfigurationError(f"Selected provider {selected!r} is not configured")
+    model_env = cfg.get("model_env")
+    configured_model = os.environ.get(model_env, "").strip() if model_env else None
+    if selected == "glm" and not configured_model:
+        raise ProviderConfigurationError(
+            f"Provider 'glm' requires {model_env} to be set; no DeepSeek fallback is allowed"
+        )
+    if configured_model:
+        model = configured_model
+    return f"{selected}/{model}"
+
+
+def configured_attempt_price(provider_name: str) -> float | None:
+    """Return the configured conservative per-attempt price, if verified."""
+    value = _config().get("providers", {}).get(provider_name, {}).get("usd_per_attempt")
+    return float(value) if value is not None else None
 
 
 def route(
@@ -89,6 +139,7 @@ def route(
     through — it may fail if the model can't handle the payload shape).
     """
     cfg = _config()
+    selected_provider = _active_provider()
     stage_cfg = cfg["stages"][stage]
     defaults = cfg.get("defaults", {})
     max_retries = int(defaults.get("max_retries", 2))
@@ -97,7 +148,8 @@ def route(
     budgets = cfg.get("budgets", {})
 
     errors: list[str] = []
-    for candidate in _candidates(stage):
+    for raw_candidate in _candidates(stage):
+        candidate = _resolve_candidate(raw_candidate, selected_provider)
         provider_name, model = candidate.split("/", 1)
         budget = budgets.get(provider_name, {}).get("daily_tokens", "unlimited")
         if usage.is_over_budget(provider_name, budget):
