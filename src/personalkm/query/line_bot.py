@@ -31,7 +31,6 @@ AskDanny — PersonalKM LINE Query Bot
 from __future__ import annotations
 
 import asyncio
-from html import escape
 import json
 import logging
 import math
@@ -39,9 +38,12 @@ import os
 import re
 import secrets
 import subprocess
+import tempfile
+import threading
 import time
 import unicodedata
 from dataclasses import dataclass, field, replace
+from html import escape
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote_plus, unquote, urlparse
@@ -71,6 +73,11 @@ app = FastAPI(title="AskDanny — PersonalKM LINE Query Bot")
 logger = logging.getLogger(__name__)
 
 DEFAULT_LIFESTYLE_VAULT = Path("~/Documents/PersonalKM/Personalkm-lifestyle-vault").expanduser()
+# Runtime-only state. Render's filesystem is ephemeral, but this keeps chat
+# identifiers out of the vault and out of git-tracked files. Deployments can
+# point this at a mounted disk with ASKDANNY_GROUP_STATE_PATH.
+DEFAULT_GROUP_STATE_PATH = Path("/tmp/askdanny-groups.json")
+_GROUP_STATE_LOCK = threading.Lock()
 
 GENERIC_DENY_TEXT = (
     "不好意思，這個機器人目前只開放給特定親友使用 🙏\n"
@@ -336,6 +343,12 @@ class AskDannyLocationEvent:
 
 
 @dataclass(frozen=True)
+class AskDannyGroupJoinEvent:
+    chat_id: str
+    chat_type: str
+
+
+@dataclass(frozen=True)
 class RegistryEntry:
     city: str
     subject: str
@@ -410,16 +423,66 @@ PENDING_LOCATION_CONFIRMATIONS: dict[str, PendingLocationConfirmation] = {}
 PENDING_LOCATIONS: dict[str, PendingLocation] = {}
 
 
+def _group_state_path() -> Path:
+    return Path(os.getenv("ASKDANNY_GROUP_STATE_PATH", str(DEFAULT_GROUP_STATE_PATH))).expanduser()
+
+
+def _masked_chat_id(chat_id: str) -> str:
+    return f"…{chat_id[-4:]}" if len(chat_id) > 4 else "…"
+
+
+def load_group_ids(path: Path | None = None) -> set[str]:
+    state_path = path or _group_state_path()
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        return set()
+    ids = state.get("group_ids", []) if isinstance(state, dict) else []
+    return {value for value in ids if isinstance(value, str) and value}
+
+
+def record_group_id(chat_id: str, *, chat_type: str, path: Path | None = None) -> bool:
+    """Persist a group/room ID once; return whether this call added it."""
+    if not chat_id:
+        return False
+    state_path = path or _group_state_path()
+    with _GROUP_STATE_LOCK:
+        ids = load_group_ids(state_path)
+        if chat_id in ids:
+            logger.info("AskDanny %s chat already recorded (%s)", chat_type, _masked_chat_id(chat_id))
+            return False
+        ids.add(chat_id)
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps({"group_ids": sorted(ids)}, ensure_ascii=False, indent=2) + "\n"
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=state_path.parent, delete=False) as tmp:
+            tmp.write(payload)
+            temporary_path = Path(tmp.name)
+        os.replace(temporary_path, state_path)
+    logger.info("AskDanny %s chat recorded (%s)", chat_type, _masked_chat_id(chat_id))
+    return True
+
+
 def askdanny_events_from_webhook(
     payload: dict,
-) -> list[AskDannyEvent | AskDannyLocationEvent | AskDannyAudioEvent]:
-    events: list[AskDannyEvent | AskDannyLocationEvent | AskDannyAudioEvent] = []
+) -> list[AskDannyEvent | AskDannyLocationEvent | AskDannyAudioEvent | AskDannyGroupJoinEvent]:
+    events: list[AskDannyEvent | AskDannyLocationEvent | AskDannyAudioEvent | AskDannyGroupJoinEvent] = []
     for raw_event in payload.get("events", []):
-        if raw_event.get("type") != "message":
+        event_type = raw_event.get("type")
+        source = raw_event.get("source", {})
+        if event_type in {"join", "memberJoined"}:
+            chat_type = source.get("type")
+            chat_id = (
+                source.get("groupId") if chat_type == "group"
+                else source.get("roomId") if chat_type == "room" else None
+            )
+            if isinstance(chat_id, str) and chat_id:
+                events.append(AskDannyGroupJoinEvent(chat_id=chat_id, chat_type=chat_type))
+            continue
+        if event_type != "message":
             continue
         message = raw_event.get("message", {})
         reply_token = raw_event.get("replyToken", "")
-        user_id = raw_event.get("source", {}).get("userId", "")
+        user_id = source.get("userId", "")
         if not reply_token:
             continue
         message_type = message.get("type")
@@ -2138,7 +2201,12 @@ async def line_webhook(
         return {"ok": True, "accepted": 0}
 
     for event in events:
-        if isinstance(event, AskDannyLocationEvent):
+        if isinstance(event, AskDannyGroupJoinEvent):
+            # LINE's join/memberJoined events are informational. In
+            # particular, never call leaveGroup/leaveRoom here: AskDanny is
+            # intended to remain available for future push messages.
+            record_group_id(event.chat_id, chat_type=event.chat_type)
+        elif isinstance(event, AskDannyLocationEvent):
             background_tasks.add_task(handle_location_event, cfg, event)
         elif isinstance(event, AskDannyAudioEvent):
             background_tasks.add_task(handle_audio_event, cfg, event)
