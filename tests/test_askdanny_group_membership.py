@@ -57,6 +57,7 @@ class _FakeLineClient:
 class AskDannyGroupMembershipTests(unittest.TestCase):
     def test_join_event_does_not_call_leave_and_records_group(self):
         group_id = "C" + "group-secret-123456"
+        background = _BackgroundTasks()
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "groups.json"
             leave_calls = []
@@ -73,10 +74,12 @@ class AskDannyGroupMembershipTests(unittest.TestCase):
                         "channel_secret": "fake-secret", "access_token": "fake-token",
                     }), \
                     patch.object(line_bot, "verify_line_signature", return_value=True), \
-                    patch.object(line_bot, "leave_group", fake_leave, create=True):
-                result = asyncio.run(line_bot.line_webhook(_Request(payload), _BackgroundTasks(), "sig"))
+                    patch.object(line_bot, "leave_group", fake_leave, create=True), \
+                    patch.object(line_bot.httpx, "AsyncClient", side_effect=AssertionError("unexpected LINE API call")):
+                result = asyncio.run(line_bot.line_webhook(_Request(payload), background, "sig"))
             self.assertEqual(result, {"ok": True, "accepted": 1})
             self.assertEqual(leave_calls, [])
+            self.assertEqual(background.calls, [])
             self.assertEqual(line_bot.load_group_ids(state_path), {group_id})
 
     def test_group_and_room_ids_are_idempotent_and_never_logged_in_full(self):
@@ -150,7 +153,8 @@ class AskDannyGroupMembershipTests(unittest.TestCase):
                 patch.object(line_bot, "askdanny_settings", return_value={"channel_secret": "fake-secret", "access_token": "fake-token"}), \
                 patch.object(line_bot, "verify_line_signature", return_value=True), \
                 patch.object(line_bot, "reply_message", new_callable=AsyncMock) as reply, \
-                patch.object(line_bot, "push_message", new_callable=AsyncMock) as push:
+                patch.object(line_bot, "push_message", new_callable=AsyncMock) as push, \
+                patch.object(line_bot.httpx, "AsyncClient", side_effect=AssertionError("unexpected LINE API call")):
             result = asyncio.run(line_bot.line_webhook(_Request(payload), background, "sig"))
         self.assertEqual(result, {"ok": True, "accepted": 0})
         self.assertEqual(background.calls, [])
@@ -170,6 +174,30 @@ class AskDannyGroupMembershipTests(unittest.TestCase):
         self.assertIn("LINE API GET /v2/bot/message/<id>/content", output)
         for secret in ("reply-secret", "U-user-secret", "message-secret", "fake-token", "text"):
             self.assertNotIn(secret, output)
+
+    def test_malformed_webhook_payloads_return_ok_without_affecting_valid_events(self):
+        malformed_payloads = [None, [], 7, "events"]
+        malformed_events = [None, 7, "event", {"type": "message", "source": None}, {"type": "message", "source": 7}]
+        malformed_payloads.extend({"events": value} for value in (None, 7, "events", malformed_events))
+        valid_payload = {
+            "events": [{
+                "type": "message",
+                "replyToken": "reply-1",
+                "source": {"type": "user", "userId": "U-user-1"},
+                "message": {"type": "text", "text": "合法訊息"},
+            }]
+        }
+        for payload in malformed_payloads:
+            with self.subTest(payload=payload), \
+                    patch.object(line_bot, "askdanny_settings", return_value={"channel_secret": "fake-secret", "access_token": "fake-token"}), \
+                    patch.object(line_bot, "verify_line_signature", return_value=True):
+                result = asyncio.run(line_bot.line_webhook(_Request(payload), _BackgroundTasks(), "sig"))
+            self.assertEqual(result, {"ok": True, "accepted": 0})
+
+        with patch.object(line_bot, "askdanny_settings", return_value={"channel_secret": "fake-secret", "access_token": "fake-token"}), \
+                patch.object(line_bot, "verify_line_signature", return_value=True):
+            result = asyncio.run(line_bot.line_webhook(_Request(valid_payload), _BackgroundTasks(), "sig"))
+        self.assertEqual(result, {"ok": True, "accepted": 1})
 
 
 if __name__ == "__main__":

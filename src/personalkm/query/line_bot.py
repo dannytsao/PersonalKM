@@ -498,12 +498,21 @@ def record_group_id(chat_id: str, *, chat_type: str, path: Path | None = None) -
 
 
 def askdanny_events_from_webhook(
-    payload: dict,
+    payload: object,
 ) -> list[AskDannyEvent | AskDannyLocationEvent | AskDannyAudioEvent | AskDannyGroupJoinEvent]:
     events: list[AskDannyEvent | AskDannyLocationEvent | AskDannyAudioEvent | AskDannyGroupJoinEvent] = []
-    for raw_event in payload.get("events", []):
+    if not isinstance(payload, dict):
+        return events
+    raw_events = payload.get("events", [])
+    if not isinstance(raw_events, list):
+        return events
+    for raw_event in raw_events:
+        if not isinstance(raw_event, dict):
+            continue
         event_type = raw_event.get("type")
         source = raw_event.get("source", {})
+        if not isinstance(source, dict):
+            source = {}
         if event_type in {"join", "memberJoined"}:
             chat_type = source.get("type")
             chat_id = (
@@ -2234,7 +2243,12 @@ async def line_webhook(
         raise HTTPException(status_code=401, detail="Invalid LINE signature")
 
     payload = await request.json()
-    for raw_event in payload.get("events", []):
+    if not isinstance(payload, dict):
+        payload = {}
+    raw_events = payload.get("events", [])
+    if not isinstance(raw_events, list):
+        raw_events = []
+    for raw_event in raw_events:
         _log_webhook_event(raw_event)
     events = askdanny_events_from_webhook(payload)
     if not events:
