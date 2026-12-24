@@ -431,6 +431,41 @@ def _masked_chat_id(chat_id: str) -> str:
     return f"…{chat_id[-4:]}" if len(chat_id) > 4 else "…"
 
 
+def _webhook_chat_suffix(source: object) -> str:
+    """Return only the final four characters of a group/room source id."""
+    if not isinstance(source, dict):
+        return "…"
+    chat_type = source.get("type")
+    chat_id = source.get("groupId") if chat_type == "group" else source.get("roomId") if chat_type == "room" else ""
+    return _masked_chat_id(chat_id) if isinstance(chat_id, str) and chat_id else "…"
+
+
+def _log_webhook_event(raw_event: object) -> None:
+    """Log safe event metadata without message text, user ids, or tokens."""
+    if not isinstance(raw_event, dict):
+        return
+    event_type = raw_event.get("type", "unknown")
+    source = raw_event.get("source", {})
+    source_type = source.get("type", "unknown") if isinstance(source, dict) else "unknown"
+    mode = raw_event.get("mode", "unknown")
+    event_id = raw_event.get("webhookEventId", "")
+    event_suffix = _masked_chat_id(event_id) if isinstance(event_id, str) and event_id else "…"
+    delivery = raw_event.get("deliveryContext", {})
+    redelivery = bool(delivery.get("isRedelivery", False)) if isinstance(delivery, dict) else False
+    chat_suffix = _webhook_chat_suffix(source)
+    logger.info(
+        "AskDanny LINE event type=%s mode=%s source.type=%s chat=%s webhookEventId=%s isRedelivery=%s",
+        event_type,
+        mode,
+        source_type,
+        chat_suffix,
+        event_suffix,
+        redelivery,
+    )
+    if event_type == "leave" and source_type in {"group", "room"}:
+        logger.warning("LINE 通知 bot 已離開 %s（%s）", source_type, chat_suffix)
+
+
 def load_group_ids(path: Path | None = None) -> set[str]:
     state_path = path or _group_state_path()
     try:
@@ -703,6 +738,7 @@ async def reply_message(access_token: str, reply_token: str, text: str) -> bool:
     payload = {"replyToken": reply_token, "messages": [{"type": "text", "text": text}]}
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
+            logger.debug("LINE API POST /v2/bot/message/reply")
             response = await client.post(
                 "https://api.line.me/v2/bot/message/reply",
                 headers=headers,
@@ -727,6 +763,7 @@ async def push_message(access_token: str, user_id: str, text: str) -> bool:
     payload = {"to": user_id, "messages": [{"type": "text", "text": text}]}
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
+            logger.debug("LINE API POST /v2/bot/message/push")
             response = await client.post(
                 "https://api.line.me/v2/bot/message/push",
                 headers=headers,
@@ -746,6 +783,7 @@ async def _download_line_audio_content(access_token: str, message_id: str) -> by
         return None
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
+            logger.debug("LINE API GET /v2/bot/message/<id>/content")
             response = await client.get(
                 f"https://api-data.line.me/v2/bot/message/{message_id}/content",
                 headers={"Authorization": f"Bearer {access_token}"},
@@ -2196,6 +2234,8 @@ async def line_webhook(
         raise HTTPException(status_code=401, detail="Invalid LINE signature")
 
     payload = await request.json()
+    for raw_event in payload.get("events", []):
+        _log_webhook_event(raw_event)
     events = askdanny_events_from_webhook(payload)
     if not events:
         return {"ok": True, "accepted": 0}

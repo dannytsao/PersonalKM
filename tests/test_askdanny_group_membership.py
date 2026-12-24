@@ -4,7 +4,7 @@ import logging
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from personalkm.query import line_bot
 
@@ -21,8 +21,37 @@ class _Request:
 
 
 class _BackgroundTasks:
+    def __init__(self):
+        self.calls = []
+
     def add_task(self, *_args, **_kwargs):
-        raise AssertionError("join events must not schedule a message handler")
+        self.calls.append((_args, _kwargs))
+
+
+class _FakeResponse:
+    status_code = 200
+    text = ""
+    content = b"audio"
+
+    def raise_for_status(self):
+        return None
+
+
+class _FakeLineClient:
+    def __init__(self, *args, **kwargs):
+        self.response = _FakeResponse()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return None
+
+    async def post(self, *_args, **_kwargs):
+        return self.response
+
+    async def get(self, *_args, **_kwargs):
+        return self.response
 
 
 class AskDannyGroupMembershipTests(unittest.TestCase):
@@ -84,6 +113,63 @@ class AskDannyGroupMembershipTests(unittest.TestCase):
             }]
         })
         self.assertEqual(events, [line_bot.AskDannyEvent("reply-1", "U-user-1", "北投早午餐")])
+
+    def test_every_webhook_event_is_logged_without_sensitive_fields(self):
+        payload = {
+            "events": [
+                {"type": "join", "mode": "active", "webhookEventId": "evt-join-123456", "source": {"type": "group", "groupId": "C-group-secret-123456"}},
+                {"type": "memberJoined", "mode": "active", "webhookEventId": "evt-member-join-123456", "source": {"type": "room", "roomId": "R-room-secret-123456"}},
+                {"type": "leave", "mode": "active", "webhookEventId": "evt-leave-123456", "source": {"type": "group", "groupId": "C-group-secret-123456"}},
+                {"type": "unfollow", "mode": "standby", "webhookEventId": "evt-unfollow-123456", "source": {"type": "user", "userId": "U-user-secret-123456"}},
+                {"type": "unsend", "mode": "active", "webhookEventId": "evt-unsend-123456", "source": {"type": "user", "userId": "U-user-secret-123456"}},
+                {"type": "memberLeft", "mode": "active", "webhookEventId": "evt-member-123456", "source": {"type": "room", "roomId": "R-room-secret-123456"}},
+                {"type": "message", "mode": "active", "webhookEventId": "evt-message-123456", "deliveryContext": {"isRedelivery": True}, "replyToken": "reply-token-secret-123456", "source": {"type": "user", "userId": "U-user-secret-123456"}, "message": {"type": "text", "text": "不應該出現在 log"}},
+            ]
+        }
+        background = _BackgroundTasks()
+        with tempfile.TemporaryDirectory() as tmp, self.assertLogs(line_bot.logger, level=logging.INFO) as captured, \
+                patch.dict("os.environ", {"ASKDANNY_GROUP_STATE_PATH": str(Path(tmp) / "groups.json")}), \
+                patch.object(line_bot, "askdanny_settings", return_value={"channel_secret": "fake-secret", "access_token": "fake-token"}), \
+                patch.object(line_bot, "verify_line_signature", return_value=True):
+            result = asyncio.run(line_bot.line_webhook(_Request(payload), background, "sig"))
+        output = "\n".join(captured.output)
+        self.assertEqual(result, {"ok": True, "accepted": 3})
+        for event_type in ("join", "memberJoined", "leave", "unfollow", "unsend", "memberLeft", "message"):
+            self.assertIn(f"type={event_type}", output)
+        self.assertIn("isRedelivery=True", output)
+        self.assertIn("LINE 通知 bot 已離開 group（…3456）", output)
+        for secret in ("C-group-secret-123456", "R-room-secret-123456", "U-user-secret-123456", "evt-message-123456", "reply-token-secret-123456", "不應該出現在 log"):
+            self.assertNotIn(secret, output)
+        self.assertIn("…3456", output)
+
+    def test_leave_event_warns_and_never_schedules_or_calls_api(self):
+        payload = {"events": [{"type": "leave", "source": {"type": "room", "roomId": "R-room-secret-987654"}}]}
+        background = _BackgroundTasks()
+        with tempfile.TemporaryDirectory() as tmp, self.assertLogs(line_bot.logger, level=logging.WARNING) as captured, \
+                patch.dict("os.environ", {"ASKDANNY_GROUP_STATE_PATH": str(Path(tmp) / "groups.json")}), \
+                patch.object(line_bot, "askdanny_settings", return_value={"channel_secret": "fake-secret", "access_token": "fake-token"}), \
+                patch.object(line_bot, "verify_line_signature", return_value=True), \
+                patch.object(line_bot, "reply_message", new_callable=AsyncMock) as reply, \
+                patch.object(line_bot, "push_message", new_callable=AsyncMock) as push:
+            result = asyncio.run(line_bot.line_webhook(_Request(payload), background, "sig"))
+        self.assertEqual(result, {"ok": True, "accepted": 0})
+        self.assertEqual(background.calls, [])
+        reply.assert_not_awaited()
+        push.assert_not_awaited()
+        self.assertIn("LINE 通知 bot 已離開 room（…7654）", "\n".join(captured.output))
+
+    def test_outbound_line_api_debug_logs_use_path_templates(self):
+        with patch.object(line_bot.httpx, "AsyncClient", _FakeLineClient), \
+                self.assertLogs(line_bot.logger, level=logging.DEBUG) as captured:
+            self.assertTrue(asyncio.run(line_bot.reply_message("fake-token", "reply-secret", "text")))
+            self.assertTrue(asyncio.run(line_bot.push_message("fake-token", "U-user-secret", "text")))
+            self.assertEqual(asyncio.run(line_bot._download_line_audio_content("fake-token", "message-secret")), b"audio")
+        output = "\n".join(captured.output)
+        self.assertIn("LINE API POST /v2/bot/message/reply", output)
+        self.assertIn("LINE API POST /v2/bot/message/push", output)
+        self.assertIn("LINE API GET /v2/bot/message/<id>/content", output)
+        for secret in ("reply-secret", "U-user-secret", "message-secret", "fake-token", "text"):
+            self.assertNotIn(secret, output)
 
 
 if __name__ == "__main__":
