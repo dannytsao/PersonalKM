@@ -24,6 +24,10 @@ class PaymentRequiredError(LLMError):
     """Provider rejected the request because payment/quota is required."""
 
 
+class ProviderConfigurationError(LLMError):
+    """A selected provider is missing required operator-supplied settings."""
+
+
 @dataclass
 class Completion:
     text: str

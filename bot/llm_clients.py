@@ -28,6 +28,10 @@ logger = logging.getLogger(__name__)
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEEPSEEK_API_KEY_ENV = "DEEPSEEK_API_KEY"
 DEEPSEEK_MODEL = "deepseek-flash"
+LLM_PROVIDER_ENV = "LLM_PROVIDER"
+GLM_API_KEY_ENV = "GLM_API_KEY"
+GLM_BASE_URL_ENV = "GLM_BASE_URL"
+GLM_MODEL_ENV = "GLM_MODEL"
 
 
 @dataclass
@@ -156,9 +160,10 @@ class DeepSeekClient:
     DEFAULT_MODEL = DEEPSEEK_MODEL
     AVAILABLE_MODELS = [DEFAULT_MODEL]
 
-    def __init__(self, api_key: str, model: Optional[str] = None):
+    def __init__(self, api_key: str, model: Optional[str] = None, base_url: Optional[str] = None):
         self.api_key = api_key
         self.default_model = model or self.DEFAULT_MODEL
+        self.base_url = base_url or DEEPSEEK_BASE_URL
         try:
             from openai import OpenAI
             self._client = OpenAI(api_key=self.api_key, base_url=self.base_url)
@@ -345,7 +350,35 @@ def get_openai_client() -> Optional[OpenAIClient]:
 
 
 def get_deepseek_client() -> Optional[DeepSeekClient]:
-    """Get a DeepSeek client when the dedicated API key is configured."""
+    """Get the selected DeepSeek-compatible cloud client.
+
+    ``LLM_PROVIDER`` defaults to DeepSeek for backwards compatibility. GLM is
+    strict: all operator-supplied settings are required and there is no
+    fallback to the DeepSeek key.
+    """
+    selected_provider = os.getenv(LLM_PROVIDER_ENV, "deepseek").strip().lower()
+    if selected_provider not in {"deepseek", "glm"}:
+        raise RuntimeError("LLM_PROVIDER must be 'deepseek' or 'glm'")
+    if selected_provider == "glm":
+        missing = [name for name in (GLM_API_KEY_ENV, GLM_BASE_URL_ENV, GLM_MODEL_ENV)
+                   if not os.getenv(name)]
+        if missing:
+            raise RuntimeError(
+                "GLM provider selected but required environment variables are missing: "
+                + ", ".join(missing)
+            )
+        try:
+            client = DeepSeekClient(
+                api_key=os.environ[GLM_API_KEY_ENV],
+                model=os.environ[GLM_MODEL_ENV],
+                base_url=os.environ[GLM_BASE_URL_ENV],
+            )
+            client.provider = "glm"
+            if client.is_available():
+                return client
+        except Exception as e:
+            logger.error("Failed to initialize selected GLM client: %s", e)
+        return None
     api_key = os.getenv(DEEPSEEK_API_KEY_ENV)
     if not api_key:
         logger.debug("%s not set", DEEPSEEK_API_KEY_ENV)
@@ -376,6 +409,18 @@ def get_default_client() -> tuple:
     Returns:
         Tuple of (client, client_info). client is never None.
     """
+    selected_provider = os.getenv(LLM_PROVIDER_ENV, "deepseek").strip().lower()
+    if selected_provider not in {"deepseek", "glm"}:
+        raise RuntimeError("LLM_PROVIDER must be 'deepseek' or 'glm'")
+    if selected_provider == "glm":
+        selected = get_deepseek_client()
+        if selected is None:
+            raise RuntimeError("LLM_PROVIDER=glm selected but GLM client is unavailable")
+        return selected, LLMClientInfo(
+            provider="glm", default_model=selected.default_model,
+            available_models=selected.list_models(), base_url=selected.base_url,
+        )
+
     # 1) Local Ollama (OpenAI-compatible) — preferred default on Mac Mini.
     base_url = os.getenv("OPENAI_BASE_URL", "")
     api_key = os.getenv("OPENAI_API_KEY")

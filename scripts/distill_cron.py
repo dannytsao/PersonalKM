@@ -134,7 +134,7 @@ class DistillBudget:
     """
 
     def __init__(self, state_path: Path, *, daily_usd: float = 0.5,
-                 usd_per_attempt: float = 0.01, round_limit: int = 50,
+                 usd_per_attempt: float | None = 0.01, round_limit: int = 50,
                  now_fn=None):
         self.state_path = state_path
         self.daily_usd = daily_usd
@@ -189,6 +189,11 @@ class DistillBudget:
         self.round_attempts += 1
         if provider_name == "ollama":
             return
+        if self.usd_per_attempt is None:
+            raise DistillRoundStopped(
+                f"no verified token price configured for provider {provider_name!r}; "
+                "refusing to spend against the Phase C budget"
+            )
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.state_path, os.O_RDWR | os.O_CREAT, 0o600)
         os.fchmod(fd, 0o600)
@@ -322,7 +327,18 @@ def run_distill(
     )
 
     budget_path = Path(os.getenv("PERSONALKM_PHASE_C_BUDGET_FILE", str(default_budget_path())))
-    budget = DistillBudget(budget_path)
+    from personalkm.llm import router as llm_router
+    active_provider = llm_router._active_provider()
+    # Legacy/fake router fixtures may not declare the active provider. Keep
+    # their historical conservative estimate; declared providers must carry a
+    # verified price (GLM intentionally does not until the operator supplies it).
+    provider_config = llm_router._config().get("providers", {})
+    attempt_price = (0.01 if active_provider not in provider_config
+                     else llm_router.configured_attempt_price(active_provider))
+    budget = DistillBudget(
+        budget_path,
+        usd_per_attempt=attempt_price,
+    )
     try:
         budget.validate()
         sidecar = LegacySidecar(budget_path.with_name("phase_c_distill_sidecar.json"))
