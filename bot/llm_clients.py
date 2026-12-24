@@ -361,7 +361,7 @@ def get_deepseek_client() -> Optional[DeepSeekClient]:
         raise RuntimeError("LLM_PROVIDER must be 'deepseek' or 'glm'")
     if selected_provider == "glm":
         missing = [name for name in (GLM_API_KEY_ENV, GLM_BASE_URL_ENV, GLM_MODEL_ENV)
-                   if not os.getenv(name)]
+                   if not os.getenv(name, "").strip()]
         if missing:
             raise RuntimeError(
                 "GLM provider selected but required environment variables are missing: "
@@ -369,9 +369,9 @@ def get_deepseek_client() -> Optional[DeepSeekClient]:
             )
         try:
             client = DeepSeekClient(
-                api_key=os.environ[GLM_API_KEY_ENV],
-                model=os.environ[GLM_MODEL_ENV],
-                base_url=os.environ[GLM_BASE_URL_ENV],
+                api_key=os.environ[GLM_API_KEY_ENV].strip(),
+                model=os.environ[GLM_MODEL_ENV].strip(),
+                base_url=os.environ[GLM_BASE_URL_ENV].strip(),
             )
             client.provider = "glm"
             if client.is_available():

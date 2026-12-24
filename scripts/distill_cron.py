@@ -51,16 +51,14 @@ logging.basicConfig(
 )
 logger = logging.getLogger("phase_c")
 
+from personalkm.propagate.distill import DistillRoundStopped
+
 
 def default_budget_path() -> Path:
     override = os.getenv("PERSONALKM_PHASE_C_BUDGET_FILE")
     if override:
         return Path(override).expanduser()
     return Path.home() / "Library" / "Application Support" / "PersonalKM" / "phase_c_distill_budget.json"
-
-
-class DistillRoundStopped(RuntimeError):
-    """Normal stop signal for a 402 or exhausted Phase C budget."""
 
 
 class LegacySidecar:
@@ -168,6 +166,10 @@ class DistillBudget:
         os.fsync(fh.fileno())
 
     def validate(self) -> None:
+        if self.usd_per_attempt is None:
+            raise DistillRoundStopped(
+                "no verified token price configured; refusing to spend against the Phase C budget"
+            )
         if not self.state_path.exists():
             return
         with self.state_path.open("r+", encoding="utf-8") as fh:
@@ -323,7 +325,7 @@ def run_distill(
     sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
     from personalkm.propagate.distill import (
         scan_for_candidates, apply_distillation, preview_distillation,
-        _parse_frontmatter, distillation_source_hash,
+        _parse_frontmatter, distillation_source_hash, DistillRoundStopped,
     )
 
     budget_path = Path(os.getenv("PERSONALKM_PHASE_C_BUDGET_FILE", str(default_budget_path())))

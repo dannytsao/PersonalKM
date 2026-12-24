@@ -61,9 +61,10 @@ def _provider(name: str) -> Provider:
     if kind == "openai_compat":
         from .openai_compat import OpenAICompatProvider
         base_url_env = cfg.get("base_url_env")
-        base_url = (os.environ.get(base_url_env) or cfg.get("base_url")) if base_url_env else cfg.get("base_url")
+        env_base_url = os.environ.get(base_url_env, "") if base_url_env else ""
+        base_url = env_base_url.strip() or cfg.get("base_url")
         required_env = cfg.get("required_env", [])
-        missing = [key for key in required_env if not os.environ.get(key)]
+        missing = [key for key in required_env if not os.environ.get(key, "").strip()]
         if missing:
             raise ProviderConfigurationError(
                 f"Provider {name!r} is selected but required environment variables "
@@ -101,7 +102,7 @@ def _resolve_candidate(candidate: str, selected: str) -> str:
     if cfg is None:
         raise ProviderConfigurationError(f"Selected provider {selected!r} is not configured")
     model_env = cfg.get("model_env")
-    configured_model = os.environ.get(model_env) if model_env else None
+    configured_model = os.environ.get(model_env, "").strip() if model_env else None
     if selected == "glm" and not configured_model:
         raise ProviderConfigurationError(
             f"Provider 'glm' requires {model_env} to be set; no DeepSeek fallback is allowed"
