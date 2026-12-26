@@ -842,8 +842,20 @@ ALL_CITY_NAMES = frozenset({
     "基隆市", "新竹市", "嘉義市",
     "新竹縣", "苗栗縣", "彰化縣", "南投縣", "雲林縣", "嘉義縣",
     "屏東縣", "宜蘭縣", "花蓮縣", "台東縣", "澎湖縣", "金門縣", "連江縣",
+    "香港",
     "未標明",
 })
+
+# Short names are common in user queries and in older registry rows.  Keep
+# 嘉義/新竹 ambiguous because each has both a city and a county; callers must
+# provide 市/縣 when they mean one of those jurisdictions.
+_CITY_SHORT_NAME_MAP = {
+    "台北": "台北市", "新北": "新北市", "桃園": "桃園市", "基隆": "基隆市",
+    "台南": "台南市", "台中": "台中市", "高雄": "高雄市", "宜蘭": "宜蘭縣",
+    "南投": "南投縣", "雲林": "雲林縣", "苗栗": "苗栗縣", "彰化": "彰化縣",
+    "屏東": "屏東縣", "花蓮": "花蓮縣", "台東": "台東縣", "澎湖": "澎湖縣",
+    "金門": "金門縣", "連江": "連江縣",
+}
 
 _CITY_DISTRICT_SUFFIX_RE = re.compile(r"^(.+?[市縣]).+?(區|鄉|鎮|市)$")
 
@@ -856,6 +868,7 @@ def _normalize_city(city: str) -> str:
     if not city:
         return "未標明"
     c = normalize_place_text(city)
+    c = _CITY_SHORT_NAME_MAP.get(c, c)
     if c in ALL_CITY_NAMES:
         return c
     m = _CITY_DISTRICT_SUFFIX_RE.match(c)

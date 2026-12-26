@@ -1,9 +1,12 @@
 import json
 import anyio
 import httpx
+import tempfile
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
+from unittest.mock import patch
 
 from personalkm.llm.base import LLMError
 from personalkm.query import line_bot
@@ -1789,6 +1792,31 @@ def test_tai_variant_and_same_named_district_in_another_city(tmp_path: Path, mon
     entries = line_bot._load_registry_entries(tmp_path)
     matches = line_bot._registry_matches_for_locations("住宿", ("中正區",), entries, "臺北住宿")
     assert {entry.store for entry in matches} == {"台北旅店"}
+
+
+class CityNormalizationTests(unittest.TestCase):
+    def test_city_normalizer_expands_short_names_and_query_matches(self) -> None:
+        short_names = {
+            "台北": "台北市", "新北": "新北市", "桃園": "桃園市", "基隆": "基隆市",
+            "台南": "台南市", "台中": "台中市", "高雄": "高雄市", "宜蘭": "宜蘭縣",
+            "南投": "南投縣", "雲林": "雲林縣", "苗栗": "苗栗縣", "彰化": "彰化縣",
+            "屏東": "屏東縣", "花蓮": "花蓮縣", "台東": "台東縣", "澎湖": "澎湖縣",
+            "金門": "金門縣", "連江": "連江縣",
+        }
+        for short, full in short_names.items():
+            self.assertEqual(line_bot._normalize_city(short), full)
+        self.assertEqual(line_bot._normalize_city("臺北"), "台北市")
+        for full in short_names.values():
+            self.assertEqual(line_bot._normalize_city(full), full)
+        self.assertEqual(line_bot._normalize_city("嘉義"), "嘉義")
+        self.assertEqual(line_bot._normalize_city("新竹"), "新竹")
+
+        with tempfile.TemporaryDirectory() as directory:
+            tmp_path = Path(directory)
+            _write_registry(tmp_path, [{"city": "台北市", "subject": "住宿", "store": "台北旅店"}])
+            with patch.object(line_bot, "route", side_effect=AssertionError()):
+                self.assertEqual(_stores("台北住宿", tmp_path), {"台北旅店"})
+                self.assertEqual(_stores("台北市住宿", tmp_path), {"台北旅店"})
 
 
 def test_store_name_query_returns_only_that_store(tmp_path: Path, monkeypatch) -> None:
