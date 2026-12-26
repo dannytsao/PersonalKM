@@ -34,6 +34,7 @@ providers:
     base_url_env: GLM_BASE_URL
     model_env: GLM_MODEL
     required_env: [GLM_API_KEY, GLM_BASE_URL, GLM_MODEL]
+    usd_per_attempt: 0  # GLM-4.7-Flash standard API is free (official pricing Free); 0 means verified free, not unknown.
   groq:
     kind: openai_compat            # transcription only for now — see below
     base_url: https://api.groq.com/openai/v1
@@ -45,7 +46,7 @@ budgets:
   openai:   { daily_tokens: 200000 }
   claude:   { daily_tokens: 300000 }
   deepseek: { daily_tokens: 5000000 }  # safety cap only — pricing is cheap enough this shouldn't bind (raised 2026-11-21 for 482-note orphan restore batch)
-  glm:      { daily_tokens: 5000000 }  # GLM actual quota unverified; Weiwei must adjust per plan.
+  glm:      { daily_tokens: 1000000 }  # Primary cap for the free model; USD cap cannot bind at price 0.
   ollama:   { daily_tokens: unlimited }
 
 defaults:

@@ -20,7 +20,7 @@ class _FakeCompletions:
     def create(self, **kwargs):
         self.calls.append(kwargs)
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))],
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"summary": "ok", "key_facts": []}'))],
             usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2),
         )
 
@@ -200,7 +200,80 @@ class GLMProviderRoutingTests(unittest.TestCase):
         budget = config["budgets"]["glm"]["daily_tokens"]
         self.assertIsInstance(budget, (int, float))
         self.assertNotEqual(budget, "unlimited")
-        self.assertEqual(budget, 5_000_000)
+        self.assertEqual(budget, 1_000_000)
+
+    def _use_repository_config(self):
+        router.CONFIG_PATH = self.ROOT / "config" / "models.yaml"
+        router._config.cache_clear()
+        router._provider.cache_clear()
+
+    def test_repository_declares_verified_free_glm_attempt_price(self):
+        original = router.CONFIG_PATH
+        try:
+            self._use_repository_config()
+            self.assertEqual(router.configured_attempt_price("glm"), 0.0)
+        finally:
+            router.CONFIG_PATH = original
+            router._config.cache_clear()
+
+    def test_phase_c_free_glm_attempt_is_recorded_without_unknown_price_stop(self):
+        from scripts.distill_cron import run_distill
+
+        vault = Path(self.tmp.name) / "vault"
+        page = vault / "wiki" / "entities" / "x.md"
+        page.parent.mkdir(parents=True)
+        page.write_text("---\ntitle: X\ncreated: 2026-01-01\n---\n\n" +
+                        "\n".join(f"### C{i} (2026-07-0{i})" for i in range(1, 6)), encoding="utf-8")
+        state = Path(self.tmp.name) / "budget.json"
+        os.environ.update({"LLM_PROVIDER": "glm", "GLM_API_KEY": "dummy-key",
+                           "GLM_BASE_URL": "https://dummy.example/v1", "GLM_MODEL": "dummy-model",
+                           "PERSONALKM_PHASE_C_BUDGET_FILE": str(state)})
+        original = router.CONFIG_PATH
+        try:
+            self._use_repository_config()
+            with patch("openai.OpenAI", _FakeOpenAI), patch("scripts.distill_cron.run_git"), \
+                 patch("personalkm.gitstate.ensure_clean_git_state", return_value=None):
+                result = run_distill(vault, limit=1, dry_run=False)
+            self.assertNotEqual((result["status"], result["exit_code"]), ("stopped", 75))
+            self.assertEqual(sum("model" in call for call in _FakeOpenAI.calls), 1)
+            saved = yaml.safe_load(state.read_text(encoding="utf-8"))
+            day = next(iter(saved))
+            self.assertEqual(saved[day]["attempts"], 1)
+            self.assertEqual(saved[day]["estimated_usd"], 0)
+        finally:
+            router.CONFIG_PATH = original
+            router._config.cache_clear()
+            router._provider.cache_clear()
+
+    def test_phase_c_round_limit_still_binds_at_free_glm_price(self):
+        from scripts.distill_cron import DistillBudget, run_distill
+
+        vault = Path(self.tmp.name) / "vault"
+        for index in range(3):
+            page = vault / "wiki" / "entities" / f"x{index}.md"
+            page.parent.mkdir(parents=True, exist_ok=True)
+            page.write_text("---\ntitle: X\ncreated: 2026-01-01\n---\n\n" +
+                            "\n".join(f"### C{i} (2026-07-0{i})" for i in range(1, 6)), encoding="utf-8")
+        state = Path(self.tmp.name) / "budget.json"
+        os.environ.update({"LLM_PROVIDER": "glm", "GLM_API_KEY": "dummy-key",
+                           "GLM_BASE_URL": "https://dummy.example/v1", "GLM_MODEL": "dummy-model",
+                           "PERSONALKM_PHASE_C_BUDGET_FILE": str(state)})
+        original = router.CONFIG_PATH
+        try:
+            self._use_repository_config()
+            real_budget = DistillBudget
+            with patch("scripts.distill_cron.DistillBudget",
+                       side_effect=lambda path, **kwargs: real_budget(path, round_limit=2, **kwargs)), \
+                 patch("openai.OpenAI", _FakeOpenAI), patch("scripts.distill_cron.run_git"), \
+                 patch("personalkm.gitstate.ensure_clean_git_state", return_value=None):
+                result = run_distill(vault, limit=0, dry_run=False)
+            self.assertEqual(result["status"], "stopped")
+            self.assertIn("round attempt limit reached (2)", result["message"])
+            self.assertEqual(sum("model" in call for call in _FakeOpenAI.calls), 2)
+        finally:
+            router.CONFIG_PATH = original
+            router._config.cache_clear()
+            router._provider.cache_clear()
 
     def test_phase_c_unknown_glm_price_still_fails_closed(self):
         from scripts.distill_cron import DistillBudget, DistillRoundStopped
