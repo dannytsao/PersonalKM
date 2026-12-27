@@ -233,9 +233,11 @@ class PhaseCReviewerGuards(unittest.TestCase):
                 second = run_distill(root, limit=1, dry_run=False)
                 page.write_text(page.read_text(encoding="utf-8") + "\n### C6 (2026-12-27)\n", encoding="utf-8")
                 third = run_distill(root, limit=1, dry_run=False)
+                fourth = run_distill(root, limit=1, dry_run=False)
             self.assertEqual(first["pages_distilled"], 1)
             self.assertEqual(second["pages_distilled"], 0)
             self.assertEqual(third["pages_distilled"], 1)
+            self.assertEqual(fourth["pages_distilled"], 0)
             self.assertEqual(route.call_count, 2)
 
     def test_fold_hash_ignores_wrapper_newlines_and_nested_fold(self):
@@ -251,6 +253,33 @@ class PhaseCReviewerGuards(unittest.TestCase):
         self.assertEqual(distillation_source_hash(expected_source), distillation_source_hash(folded))
         fm, folded_body = _parse_frontmatter("---\ndistill_source_hash: " + distillation_source_hash(expected_source) + "\n---\n" + folded)
         self.assertFalse(check_trigger(fm, folded_body).should_trigger)
+
+    def test_nested_fold_depths_unwrap_and_apply_keeps_one_fold(self):
+        from personalkm.propagate.distill import DistillationPreview, apply_distillation, distillation_source_hash
+        source = "BEFORE SUMMARY\n\n### Original (2026-12-01)\nkeep-me"
+        body = source
+        for depth in range(3):
+            body = f"## 濃縮摘要（2026-12-27）\n\nsummary-{depth}\n\n<details>\n<summary>x</summary>\n\n{body}\n\n</details>"
+        self.assertEqual(distillation_source_hash(source), distillation_source_hash(body))
+        for depth in range(5):
+            body = f"## 濃縮摘要（2026-12-27）\n\nsummary-{depth}\n\n<details>\n<summary>x</summary>\n\n{body}\n\n</details>"
+        self.assertEqual(distillation_source_hash(source), distillation_source_hash(body))
+
+        with tempfile.TemporaryDirectory() as td:
+            page = Path(td) / "nested.md"
+            page.write_text("---\ntitle: Nested\ncreated: 2026-12-01\n---\n\n" + body, encoding="utf-8")
+            preview = DistillationPreview(page, "Nested", True, "test", 1, proposed_summary="new")
+            self.assertTrue(apply_distillation(page, preview))
+            written = page.read_text(encoding="utf-8")
+            self.assertEqual(written.count("<details>"), 1)
+            self.assertIn("BEFORE SUMMARY", written)
+            self.assertIn("keep-me", written)
+
+    def test_prefix_before_generated_summary_is_hashed(self):
+        from personalkm.propagate.distill import distillation_source_hash
+        body = "prefix-edit\n\n## 濃縮摘要（2026-12-27）\n\nsummary\n\n<details>\n<summary>x</summary>\n\nsource\n\n</details>"
+        changed = body.replace("prefix-edit", "different-prefix")
+        self.assertNotEqual(distillation_source_hash(body), distillation_source_hash(changed))
 
     def test_2900_legacy_pages_two_runs_keep_vault_clean(self):
         from scripts.distill_cron import run_distill
