@@ -172,6 +172,24 @@ def _balanced_details(body: str) -> tuple[int, int, str] | None:
     return None
 
 
+def _drop_orphan_closings(text: str) -> str:
+    depth = 0
+    out = []
+    pos = 0
+    for match in _DETAILS_TAG_RE.finditer(text):
+        out.append(text[pos:match.start()])
+        tag = match.group(0)
+        if tag.lower().startswith("<details"):
+            depth += 1
+            out.append(tag)
+        elif depth:
+            depth -= 1
+            out.append(tag)
+        pos = match.end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def _strip_generated_prefix(prefix: str) -> str:
     summary = re.search(r"^## 濃縮摘要[（(].*?$", prefix, re.MULTILINE)
     return prefix[:summary.start()] if summary else prefix
@@ -180,12 +198,18 @@ def _strip_generated_prefix(prefix: str) -> str:
 def _unwrap_distillation_body(body: str) -> str:
     block = _balanced_details(body)
     if not block:
-        return body.strip()
+        return _drop_orphan_closings(body).strip()
     start, end, inner = block
-    summary_end = re.search(r"</summary\s*>", inner, re.IGNORECASE)
-    if summary_end:
-        inner = inner[summary_end.end():]
     prefix = _strip_generated_prefix(body[:start])
+    anchored_summary = re.match(r"^\s*<summary\b.*?</summary\s*>", inner, re.DOTALL | re.IGNORECASE)
+    generated = bool(anchored_summary and re.search(r"<summary\b[^>]*>\s*原始 Captures", anchored_summary.group(0), re.IGNORECASE))
+    if not generated:
+        generated = bool(re.search(r"## 濃縮摘要[（(].*?$", body[:start], re.MULTILINE))
+    if not generated:
+        preserved = body[start:end]
+        return "\n".join(part.strip() for part in (prefix, preserved, _unwrap_distillation_body(body[end:])) if part.strip())
+    if anchored_summary:
+        inner = inner[anchored_summary.end():]
     return "\n".join(
         part.strip() for part in
         (prefix, _unwrap_distillation_body(inner), body[end:]) if part.strip()
@@ -199,7 +223,7 @@ def distillation_source(body: str) -> str:
     later captures may be appended outside it. Both regions therefore belong
     in the hash; only the generated ``## 濃縮摘要`` prefix is excluded.
     """
-    return _unwrap_distillation_body(body)
+    return re.sub(r"\n{2,}", "\n", _drop_orphan_closings(_unwrap_distillation_body(body))).strip()
 
 
 def distillation_source_hash(body: str) -> str:
