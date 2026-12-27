@@ -153,6 +153,72 @@ def _parse_frontmatter(content: str) -> tuple[dict, str]:
     return fm, body
 
 
+_DETAILS_TAG_RE = re.compile(r"<details\b[^>]*>|</details\s*>", re.IGNORECASE)
+
+
+def _balanced_details(body: str) -> tuple[int, int, str] | None:
+    """Return the outermost balanced details block and its inner text."""
+    first = re.search(r"<details\b[^>]*>", body, re.IGNORECASE)
+    if not first:
+        return None
+    depth = 0
+    for match in _DETAILS_TAG_RE.finditer(body, first.start()):
+        if match.group(0).lower().startswith("<details"):
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                return first.start(), match.end(), body[first.end():match.start()]
+    return None
+
+
+def _drop_orphan_closings(text: str) -> str:
+    depth = 0
+    out = []
+    pos = 0
+    for match in _DETAILS_TAG_RE.finditer(text):
+        out.append(text[pos:match.start()])
+        tag = match.group(0)
+        if tag.lower().startswith("<details"):
+            depth += 1
+            out.append(tag)
+        elif depth:
+            depth -= 1
+            out.append(tag)
+        elif text[match.end():].startswith("\n"):
+            pos = match.end() + 1
+            continue
+        pos = match.end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _strip_generated_prefix(prefix: str) -> str:
+    summary = re.search(r"^## 濃縮摘要[（(].*?$", prefix, re.MULTILINE)
+    return prefix[:summary.start()] if summary else prefix
+
+
+def _unwrap_distillation_body(body: str) -> str:
+    block = _balanced_details(body)
+    if not block:
+        return _drop_orphan_closings(body).strip()
+    start, end, inner = block
+    prefix = _strip_generated_prefix(body[:start])
+    anchored_summary = re.match(r"^\s*<summary\b.*?</summary\s*>", inner, re.DOTALL | re.IGNORECASE)
+    generated = bool(anchored_summary and re.search(r"<summary\b[^>]*>\s*原始 Captures", anchored_summary.group(0), re.IGNORECASE))
+    if not generated:
+        generated = bool(re.search(r"^## 濃縮摘要[（(].*?$", body[:start], re.MULTILINE))
+    if not generated:
+        preserved = body[start:end]
+        return "\n".join(part.strip() for part in (prefix, preserved, _unwrap_distillation_body(body[end:])) if part.strip())
+    if anchored_summary:
+        inner = inner[anchored_summary.end():]
+    return "\n".join(
+        part.strip() for part in
+        (prefix, _unwrap_distillation_body(inner), body[end:]) if part.strip()
+    )
+
+
 def distillation_source(body: str) -> str:
     """Return capture source text, excluding the generated summary section.
 
@@ -160,15 +226,7 @@ def distillation_source(body: str) -> str:
     later captures may be appended outside it. Both regions therefore belong
     in the hash; only the generated ``## 濃縮摘要`` prefix is excluded.
     """
-    details = re.search(r"<details>\s*<summary>.*?</summary>\s*(.*?)\s*</details>", body, re.DOTALL)
-    if not details:
-        return body.strip()
-    prefix = body[:details.start()]
-    summary = re.search(r"^## 濃縮摘要[（(].*?$", prefix, re.MULTILINE)
-    if summary:
-        prefix = prefix[:summary.start()]
-    suffix = body[details.end():]
-    return f"{prefix}\n{details.group(1)}\n{suffix}".strip()
+    return _drop_orphan_closings(_unwrap_distillation_body(body)).strip()
 
 
 def distillation_source_hash(body: str) -> str:
@@ -363,7 +421,8 @@ def apply_distillation(path: Path, preview: DistillationPreview) -> bool:
     distill_count = _get_int_field(fm_text, "distill_count") + 1
 
     fm_text = _set_field(fm_text, "last_distilled", today)
-    fm_text = _set_field(fm_text, "distill_source_hash", distillation_source_hash(body))
+    source = distillation_source(body)
+    fm_text = _set_field(fm_text, "distill_source_hash", distillation_source_hash(source))
     fm_text = _set_field(fm_text, "distill_count", str(distill_count))
     fm_text = _set_field(fm_text, "captures_count", str(preview.captures_count))
     fm_text = _set_field(fm_text, "active_captures", "0")
@@ -379,7 +438,7 @@ def apply_distillation(path: Path, preview: DistillationPreview) -> bool:
         f"<details>\n"
         f"<summary>原始 Captures（點擊展開，共 {preview.captures_count} 筆，"
         f"最後濃縮於 {today}）</summary>\n\n"
-        f"{body.strip()}\n\n"
+        f"{source}\n\n"
         f"</details>\n"
     )
 

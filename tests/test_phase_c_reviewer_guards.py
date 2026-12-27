@@ -214,6 +214,125 @@ class PhaseCReviewerGuards(unittest.TestCase):
                     run_distill(root, limit=1, dry_run=False)
                     route.assert_not_called()
 
+    def test_distilled_page_skips_then_new_capture_reselects(self):
+        from scripts.distill_cron import run_distill
+        with tempfile.TemporaryDirectory() as td:
+            root, state = Path(td) / "vault", Path(td) / "state" / "budget.json"
+            page = root / "wiki" / "entities" / "x.md"
+            page.parent.mkdir(parents=True)
+            page.write_text(
+                "---\ntitle: X\ncreated: 2026-12-01\n---\n\n"
+                + "\n".join(f"### C{i} (2026-12-0{i})" for i in range(1, 6)),
+                encoding="utf-8",
+            )
+            with patch.dict("os.environ", {"PERSONALKM_PHASE_C_BUDGET_FILE": str(state)}), \
+                 patch("scripts.distill_cron.run_git"), \
+                 patch("personalkm.gitstate.ensure_clean_git_state", return_value=None), \
+                 patch("personalkm.propagate.distill.route", return_value={"summary": "ok", "key_facts": []}) as route:
+                first = run_distill(root, limit=1, dry_run=False)
+                second = run_distill(root, limit=1, dry_run=False)
+                page.write_text(page.read_text(encoding="utf-8") + "\n### C6 (2026-12-27)\n", encoding="utf-8")
+                third = run_distill(root, limit=1, dry_run=False)
+                fourth = run_distill(root, limit=1, dry_run=False)
+            self.assertEqual(first["pages_distilled"], 1)
+            self.assertEqual(second["pages_distilled"], 0)
+            self.assertEqual(third["pages_distilled"], 1)
+            self.assertEqual(fourth["pages_distilled"], 0)
+            self.assertEqual(route.call_count, 2)
+
+    def test_fold_hash_ignores_wrapper_newlines_and_nested_fold(self):
+        from personalkm.propagate.distill import check_trigger, distillation_source_hash, _parse_frontmatter
+        source = "## Capture (2026-12-01)\n\nbody"
+        folded = (
+            "\n## 濃縮摘要（2026-12-27）\n\nsummary\n\n- fact (2026-12-01)\n\n"
+            "<details>\n<summary>原始 Captures</summary>\n\n"
+            + source
+            + "\n\n</details>\n\n### New (2026-12-27)\nnew"
+        )
+        expected_source = source + "\n### New (2026-12-27)\nnew"
+        self.assertEqual(distillation_source_hash(expected_source), distillation_source_hash(folded))
+        fm, folded_body = _parse_frontmatter("---\ndistill_source_hash: " + distillation_source_hash(expected_source) + "\n---\n" + folded)
+        self.assertFalse(check_trigger(fm, folded_body).should_trigger)
+
+    def test_nested_fold_depths_unwrap_and_apply_keeps_one_fold(self):
+        from personalkm.propagate.distill import DistillationPreview, apply_distillation, distillation_source_hash
+        source = "BEFORE SUMMARY\n\n### Original (2026-12-01)\nkeep-me"
+        body = source
+        for depth in range(3):
+            body = f"## 濃縮摘要（2026-12-27）\n\nsummary-{depth}\n\n<details>\n<summary>x</summary>\n\n{body}\n\n</details>"
+        self.assertEqual(distillation_source_hash(source), distillation_source_hash(body))
+        for depth in range(5):
+            body = f"## 濃縮摘要（2026-12-27）\n\nsummary-{depth}\n\n<details>\n<summary>x</summary>\n\n{body}\n\n</details>"
+        self.assertEqual(distillation_source_hash(source), distillation_source_hash(body))
+
+        with tempfile.TemporaryDirectory() as td:
+            page = Path(td) / "nested.md"
+            page.write_text("---\ntitle: Nested\ncreated: 2026-12-01\n---\n\n" + body, encoding="utf-8")
+            preview = DistillationPreview(page, "Nested", True, "test", 1, proposed_summary="new")
+            self.assertTrue(apply_distillation(page, preview))
+            written = page.read_text(encoding="utf-8")
+            self.assertEqual(written.count("<details>"), 1)
+            self.assertIn("BEFORE SUMMARY", written)
+            self.assertIn("keep-me", written)
+
+    def test_prefix_before_generated_summary_is_hashed(self):
+        from personalkm.propagate.distill import distillation_source_hash
+        body = "prefix-edit\n\n## 濃縮摘要（2026-12-27）\n\nsummary\n\n<details>\n<summary>x</summary>\n\nsource\n\n</details>"
+        changed = body.replace("prefix-edit", "different-prefix")
+        self.assertNotEqual(distillation_source_hash(body), distillation_source_hash(changed))
+
+    def test_orphan_closings_are_dropped_without_losing_text(self):
+        from personalkm.propagate.distill import check_trigger, distillation_source_hash
+        body = "## 濃縮摘要（2026-12-27）\n\nsummary\n\n<details>\n<summary>原始 Captures</summary>\n\nOPEN\n</details>\n</details>\nTEXT"
+        source = "OPEN\nTEXT"
+        self.assertEqual(distillation_source_hash(body), distillation_source_hash(source))
+        self.assertFalse(check_trigger({"distill_source_hash": distillation_source_hash(source)}, body).should_trigger)
+
+    def test_user_fold_and_later_generated_fold_are_distinguished(self):
+        from personalkm.propagate.distill import distillation_source_hash
+        body = (
+            "<details>\n<summary>LABEL</summary>\nUSER\n</details>\n"
+            "## 濃縮摘要（2026-12-27）\n\nsummary\n\n"
+            "<details>\n<summary>原始 Captures (x)</summary>\n\nSOURCE\n</details>"
+        )
+        source = "<details>\n<summary>LABEL</summary>\nUSER\n</details>\nSOURCE"
+        self.assertEqual(distillation_source_hash(body), distillation_source_hash(source))
+
+    def test_nested_summary_does_not_strip_outer_text(self):
+        from personalkm.propagate.distill import distillation_source
+        body = "## 濃縮摘要（2026-12-27）\n\nsummary\n\n<details>\nOUTER TEXT\n<details>\n<summary>LABEL</summary>INNER\n</details>\n</details>"
+        extracted = distillation_source(body)
+        self.assertIn("OUTER TEXT", extracted)
+        self.assertIn("LABEL", extracted)
+
+    def test_apply_preserves_capture_paragraph_breaks(self):
+        from personalkm.propagate.distill import DistillationPreview, apply_distillation
+        with tempfile.TemporaryDirectory() as td:
+            page = Path(td) / "paragraphs.md"
+            page.write_text("---\ntitle: P\ncreated: 2026-12-01\n---\n\n### Capture 1 (2026-12-01)\n\nParagraph one.\n\nParagraph two.", encoding="utf-8")
+            apply_distillation(page, DistillationPreview(page, "P", True, "test", 1, proposed_summary="new"))
+            self.assertIn("Paragraph one.\n\nParagraph two.", page.read_text(encoding="utf-8"))
+
+    def test_user_details_survives_source_and_apply(self):
+        from personalkm.propagate.distill import DistillationPreview, apply_distillation, distillation_source
+        user = "<details>\n<summary>LABEL</summary>\nx\n</details>"
+        self.assertIn(user, distillation_source(user))
+        with tempfile.TemporaryDirectory() as td:
+            page = Path(td) / "user.md"
+            page.write_text("---\ntitle: User\ncreated: 2026-12-01\n---\n\n" + user, encoding="utf-8")
+            apply_distillation(page, DistillationPreview(page, "User", True, "test", 1, proposed_summary="new"))
+            self.assertIn(user, page.read_text(encoding="utf-8"))
+
+    def test_generated_fold_after_user_fold_is_processed_after_first_fold(self):
+        from personalkm.propagate.distill import distillation_source, distillation_source_hash
+        user = "<details>\n<summary>LABEL</summary>\nx\n</details>"
+        body = user + "\n## 濃縮摘要（2026-12-27）\n\nsummary\n\n<details>\n<summary>原始 Captures</summary>\n\nCAPTURE\n</details>"
+        extracted = distillation_source(body)
+        self.assertIn(user, extracted)
+        self.assertIn("CAPTURE", extracted)
+        self.assertNotIn("## 濃縮摘要", extracted)
+        self.assertEqual(distillation_source_hash(body), distillation_source_hash(extracted))
+
     def test_2900_legacy_pages_two_runs_keep_vault_clean(self):
         from scripts.distill_cron import run_distill
         with tempfile.TemporaryDirectory() as td:
