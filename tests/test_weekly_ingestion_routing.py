@@ -73,6 +73,12 @@ stages:
              patch.object(router.usage, "record"):
             return router.route(stage, "prompt", **kwargs)
 
+    def _repository_config(self):
+        path = Path(__file__).resolve().parents[1] / "config" / "models.yaml"
+        router.CONFIG_PATH = path
+        router._config.cache_clear()
+        router._provider.cache_clear()
+
     def test_render_and_opt_out_skip_ollama_but_mac_tries_it(self):
         ollama, fallback = _Provider('{"ok": true}'), _Provider('{"fallback": true}')
         os.environ["RENDER"] = "true"
@@ -99,6 +105,34 @@ stages:
         self.assertEqual(glm.calls, 1)
         self.assertEqual(ollama.calls, 0)
 
+    def test_repository_config_render_skips_ollama(self):
+        self._repository_config()
+        os.environ["RENDER"] = "true"
+        ollama, fallback = _Provider('{"wrong": true}'), _Provider('{"ok": true}')
+        result = self._route_with(
+            {"ollama": ollama, "minimax": fallback}, stage="wikilink_analysis"
+        )
+        self.assertEqual(result.text, '{"ok": true}')
+        self.assertEqual(ollama.calls, 0)
+        self.assertEqual(fallback.calls, 1)
+
+    def test_repository_config_glm_and_deepseek_entity_extraction_primaries(self):
+        self._repository_config()
+        os.environ.update({
+            "LLM_PROVIDER": "glm", "GLM_MODEL": "glm-model", "GLM_API_KEY": "key",
+            "GLM_BASE_URL": "https://operator.example/v1",
+        })
+        glm = _Provider('{"ok": true}')
+        result = self._route_with({"glm": glm}, stage="entity_extraction", expect_json=True)
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(glm.calls, 1)
+
+        os.environ.update({"LLM_PROVIDER": "deepseek", "DEEPSEEK_API_KEY": "key"})
+        deepseek = _Provider('{"ok": true}')
+        result = self._route_with({"deepseek": deepseek}, stage="entity_extraction", expect_json=True)
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(deepseek.calls, 1)
+
     def test_json_parser_strips_think_and_fences_but_rejects_garbage(self):
         self.assertEqual(
             parse_json_strict('<think>{"internal": "reasoning"}</think>\n{"ok": true}'),
@@ -107,6 +141,12 @@ stages:
         self.assertEqual(parse_json_strict('```json\n{"ok": true}\n```'), {"ok": True})
         with self.assertRaises(LLMError):
             parse_json_strict("not json at all")
+        for leaked in (
+            '<think>Let me output {"leaked_draft": true} wait truncated',
+            '<think>first</think><think>{"leaked_draft": true}</think>{"ok": true}',
+        ):
+            with self.assertRaises(LLMError):
+                parse_json_strict(leaked)
 
     def test_rate_limit_retries_with_increasing_delays_and_charges_attempts(self):
         provider = _Provider(_HTTPError(429), _HTTPError(429), '{"ok": true}')
@@ -124,6 +164,34 @@ stages:
         with patch("personalkm.llm.router.time.sleep") as sleep:
             self._route_with({"ollama": provider})
         sleep.assert_called_once_with(7.0)
+
+    def test_retry_after_nonfinite_uses_computed_backoff(self):
+        provider = _Provider(_HTTPError(429, headers={"Retry-After": "nan"}), '{"ok": true}')
+        with patch("personalkm.llm.router.time.sleep") as sleep, patch(
+            "personalkm.llm.router.random.uniform", return_value=0
+        ):
+            self._route_with({"ollama": provider})
+        sleep.assert_called_once_with(2.0)
+
+    def test_boolean_local_provider_flags_and_string_rate_code(self):
+        os.environ["RENDER"] = "true"
+        self.assertFalse(router._local_provider_allowed("ollama", {"local_only": True}))
+        for value in ("", "0", "false", "no", "off"):
+            os.environ["RENDER"] = value
+            self.assertTrue(router._local_provider_allowed("ollama", {"local_only": True}))
+        os.environ["RENDER"] = "true"
+        self.assertTrue(router._local_provider_allowed("other", {"local_only": False}))
+        self.assertTrue(router._is_rate_limited(SimpleNamespace(code="1305")))
+        self.assertFalse(router._is_rate_limited(RuntimeError("13050 and 429")))
+
+    def test_normal_failures_get_max_retries_after_rate_limit(self):
+        provider = _Provider(_HTTPError(429), LLMError("bad json"), LLMError("bad json"), '{"ok": true}')
+        with patch("personalkm.llm.router.time.sleep"), patch(
+            "personalkm.llm.router.random.uniform", return_value=0
+        ):
+            with self.assertRaises(LLMError):
+                self._route_with({"ollama": provider, "minimax": _Provider(LLMError("fallback"))})
+        self.assertEqual(provider.calls, 3)
 
     def test_rate_limit_exhaustion_falls_through_and_non429_does_not_backoff(self):
         first = _Provider(_HTTPError(429), _HTTPError(429), _HTTPError(429))

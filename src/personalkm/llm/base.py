@@ -70,6 +70,8 @@ def parse_json_strict(text: str) -> dict | list:
     # malformed/unclosed reasoning remains invalid JSON and fails closed.
     cleaned = re.sub(r"^\s*<think>.*?</think>\s*", "", text, count=1, flags=re.DOTALL)
     cleaned = re.sub(r"```(?:json)?", "", cleaned).strip().strip("`").strip()
+    if re.search(r"</?think\b", cleaned, re.IGNORECASE):
+        raise LLMError(f"Model returned unparseable JSON: {text[:200]!r}")
     try:
         return json.loads(cleaned)
     except json.JSONDecodeError:

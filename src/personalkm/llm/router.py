@@ -17,8 +17,10 @@ Every successful call is recorded to usage accounting.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import random
+import re
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -138,7 +140,11 @@ def _local_provider_allowed(provider_name: str, provider_cfg: dict) -> bool:
     """Keep local inference out of cloud workers unless explicitly enabled."""
     if not provider_cfg.get("local_only"):
         return True
-    return not (os.environ.get("RENDER") or os.environ.get(LOCAL_PROVIDER_OPTOUT_ENV))
+    false_values = {"", "0", "false", "no", "off"}
+    return not any(
+        os.environ.get(name, "").strip().lower() not in false_values
+        for name in ("RENDER", LOCAL_PROVIDER_OPTOUT_ENV)
+    )
 
 
 def _status_code(error: Exception) -> int | None:
@@ -148,10 +154,10 @@ def _status_code(error: Exception) -> int | None:
 
 def _is_rate_limited(error: Exception) -> bool:
     status = _status_code(error)
-    if status in (429, 1305) or getattr(error, "code", None) == 1305:
+    if status in (429, 1305) or str(getattr(error, "code", "")) == "1305":
         return True
     # Z.ai can expose its application code only in the exception text.
-    return "1305" in str(error) and "429" in str(error)
+    return re.search(r"\b1305\b", str(error)) is not None and "429" in str(error)
 
 
 def _retry_after_seconds(error: Exception) -> float | None:
@@ -161,7 +167,8 @@ def _retry_after_seconds(error: Exception) -> float | None:
         return None
     value = headers.get("retry-after") or headers.get("Retry-After")
     try:
-        return max(0.0, float(value)) if value is not None else None
+        parsed = float(value) if value is not None else None
+        return max(0.0, parsed) if parsed is not None and math.isfinite(parsed) else None
     except (TypeError, ValueError):
         return None
 
@@ -232,6 +239,7 @@ def route(
         provider = _provider(provider_name)
         attempt = 0
         rate_limit_retries = 0
+        normal_failures = 0
         normal_max_attempts = max_retries
         while True:
             attempt += 1
@@ -250,9 +258,10 @@ def route(
             except PaymentRequiredError:
                 raise
             except LLMError as e:  # unparseable JSON — retry same model once
+                normal_failures += 1
                 log.warning("[%s] %s attempt %d: %s", stage, candidate, attempt, e)
                 errors.append(f"{candidate}#{attempt}: {e}")
-                if attempt >= normal_max_attempts:
+                if normal_failures >= normal_max_attempts:
                     break
             except Exception as e:  # transport/provider failure
                 status_code = _status_code(e)
@@ -279,7 +288,8 @@ def route(
                     break
                 log.warning("[%s] %s attempt %d failed: %s", stage, candidate, attempt, e)
                 errors.append(f"{candidate}#{attempt}: {e}")
-                if attempt >= normal_max_attempts + rate_limit_retries:
+                normal_failures += 1
+                if normal_failures >= normal_max_attempts:
                     break
 
     error = LLMError(f"All models exhausted for stage '{stage}': {errors}")
