@@ -166,9 +166,16 @@ def distillation_source(body: str) -> str:
     prefix = body[:details.start()]
     summary = re.search(r"^## 濃縮摘要[（(].*?$", prefix, re.MULTILINE)
     if summary:
-        prefix = prefix[:summary.start()]
+        # The generated summary occupies the whole prefix before the fold;
+        # remove its heading and all following summary/key-fact lines.
+        prefix = ""
     suffix = body[details.end():]
-    return f"{prefix}\n{details.group(1)}\n{suffix}".strip()
+    # ``apply_distillation`` writes the original body with ``body.strip()``
+    # inside the fold.  Normalize each region before joining so the hash of
+    # that folded page is identical to the hash recorded before the write;
+    # otherwise wrapper newlines change the hash and every subsequent scan
+    # incorrectly selects the page again.
+    return "\n".join(part.strip() for part in (prefix, details.group(1), suffix) if part.strip())
 
 
 def distillation_source_hash(body: str) -> str:

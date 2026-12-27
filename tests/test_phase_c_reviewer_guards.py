@@ -214,6 +214,44 @@ class PhaseCReviewerGuards(unittest.TestCase):
                     run_distill(root, limit=1, dry_run=False)
                     route.assert_not_called()
 
+    def test_distilled_page_skips_then_new_capture_reselects(self):
+        from scripts.distill_cron import run_distill
+        with tempfile.TemporaryDirectory() as td:
+            root, state = Path(td) / "vault", Path(td) / "state" / "budget.json"
+            page = root / "wiki" / "entities" / "x.md"
+            page.parent.mkdir(parents=True)
+            page.write_text(
+                "---\ntitle: X\ncreated: 2026-12-01\n---\n\n"
+                + "\n".join(f"### C{i} (2026-12-0{i})" for i in range(1, 6)),
+                encoding="utf-8",
+            )
+            with patch.dict("os.environ", {"PERSONALKM_PHASE_C_BUDGET_FILE": str(state)}), \
+                 patch("scripts.distill_cron.run_git"), \
+                 patch("personalkm.gitstate.ensure_clean_git_state", return_value=None), \
+                 patch("personalkm.propagate.distill.route", return_value={"summary": "ok", "key_facts": []}) as route:
+                first = run_distill(root, limit=1, dry_run=False)
+                second = run_distill(root, limit=1, dry_run=False)
+                page.write_text(page.read_text(encoding="utf-8") + "\n### C6 (2026-12-27)\n", encoding="utf-8")
+                third = run_distill(root, limit=1, dry_run=False)
+            self.assertEqual(first["pages_distilled"], 1)
+            self.assertEqual(second["pages_distilled"], 0)
+            self.assertEqual(third["pages_distilled"], 1)
+            self.assertEqual(route.call_count, 2)
+
+    def test_fold_hash_ignores_wrapper_newlines_and_nested_fold(self):
+        from personalkm.propagate.distill import check_trigger, distillation_source_hash, _parse_frontmatter
+        source = "## Capture (2026-12-01)\n\nbody"
+        folded = (
+            "\n## 濃縮摘要（2026-12-27）\n\nsummary\n\n- fact (2026-12-01)\n\n"
+            "<details>\n<summary>原始 Captures</summary>\n\n"
+            + source
+            + "\n\n</details>\n\n### New (2026-12-27)\nnew"
+        )
+        expected_source = source + "\n### New (2026-12-27)\nnew"
+        self.assertEqual(distillation_source_hash(expected_source), distillation_source_hash(folded))
+        fm, folded_body = _parse_frontmatter("---\ndistill_source_hash: " + distillation_source_hash(expected_source) + "\n---\n" + folded)
+        self.assertFalse(check_trigger(fm, folded_body).should_trigger)
+
     def test_2900_legacy_pages_two_runs_keep_vault_clean(self):
         from scripts.distill_cron import run_distill
         with tempfile.TemporaryDirectory() as td:
