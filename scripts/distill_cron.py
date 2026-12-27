@@ -185,13 +185,14 @@ class DistillBudget:
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
-    def consume_attempt(self, provider_name: str = "") -> None:
+    def consume_attempt(self, provider_name: str = "", usd_per_attempt: float | None = None) -> None:
         if self.round_attempts >= self.round_limit:
             raise DistillRoundStopped(f"round attempt limit reached ({self.round_limit})")
         self.round_attempts += 1
         if provider_name == "ollama":
             return
-        if self.usd_per_attempt is None:
+        price = self.usd_per_attempt if usd_per_attempt is None else usd_per_attempt
+        if price is None:
             raise DistillRoundStopped(
                 f"no verified token price configured for provider {provider_name!r}; "
                 "refusing to spend against the Phase C budget"
@@ -206,10 +207,10 @@ class DistillBudget:
                 data = self._load_locked(fh)
                 state = data.get(today, {"attempts": 0, "estimated_usd": 0.0})
                 spent = float(state.get("estimated_usd", 0.0))
-                if spent + self.usd_per_attempt > self.daily_usd + 1e-9:
+                if spent + price > self.daily_usd + 1e-9:
                     raise DistillRoundStopped(f"daily cloud budget reached (${self.daily_usd:.2f})")
                 state["attempts"] = int(state.get("attempts", 0)) + 1
-                state["estimated_usd"] = round(spent + self.usd_per_attempt, 6)
+                state["estimated_usd"] = round(spent + price, 6)
                 data[today] = state
                 self._save_locked(fh, data)
             finally:
@@ -380,8 +381,13 @@ def run_distill(
 
     for candidate in candidates:
         try:
+            def charge_attempt(provider_name: str) -> None:
+                budget.consume_attempt(
+                    provider_name,
+                    usd_per_attempt=llm_router.configured_attempt_price(provider_name),
+                )
             p = preview_distillation(candidate.path, call_llm=True,
-                                     route_kwargs={"attempt_callback": budget.consume_attempt},
+                                     route_kwargs={"attempt_callback": charge_attempt},
                                      legacy_source_hash=candidate.legacy_source_hash)
         except Exception as e:
             if _is_http_402(e):

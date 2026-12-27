@@ -71,7 +71,8 @@ def _provider(name: str) -> Provider:
                 f"are missing: {', '.join(missing)}"
             )
         return OpenAICompatProvider(
-            name, api_key_env=cfg["api_key_env"], base_url=base_url
+            name, api_key_env=cfg["api_key_env"], base_url=base_url,
+            extra_body=cfg.get("extra_body"),
         )
     if kind == "gemini":
         from .gemini import GeminiProvider
@@ -82,6 +83,16 @@ def _provider(name: str) -> Provider:
 def _candidates(stage: str) -> list[str]:
     s = _config()["stages"][stage]
     return [s["primary"], *s.get("fallback", [])]
+
+
+def _candidate_allowed(stage: str, candidate: str, selected: str) -> bool:
+    """Apply an optional stage policy to provider fallbacks."""
+    policy = _config()["stages"].get(stage, {}).get("fallback_provider_policy", {}).get(selected)
+    if policy != "free_only":
+        return True
+    provider_name = candidate.split("/", 1)[0]
+    price = configured_attempt_price(provider_name)
+    return price is not None and price <= 0
 
 
 def _active_provider() -> str:
@@ -144,13 +155,17 @@ def route(
     defaults = cfg.get("defaults", {})
     max_retries = int(defaults.get("max_retries", 2))
     timeout_s = int(defaults.get("timeout_s", 120))
-    max_out = int(stage_cfg.get("max_output_tokens", 1000))
     budgets = cfg.get("budgets", {})
 
     errors: list[str] = []
-    for raw_candidate in _candidates(stage):
+    for candidate_index, raw_candidate in enumerate(_candidates(stage)):
         candidate = _resolve_candidate(raw_candidate, selected_provider)
         provider_name, model = candidate.split("/", 1)
+        if candidate_index > 0 and not _candidate_allowed(stage, candidate, selected_provider):
+            errors.append(f"{candidate}: disallowed by provider policy")
+            continue
+        provider_cfg = cfg.get("providers", {}).get(provider_name, {})
+        max_out = int(provider_cfg.get("max_output_tokens", stage_cfg.get("max_output_tokens", 1000)))
         budget = budgets.get(provider_name, {}).get("daily_tokens", "unlimited")
         if usage.is_over_budget(provider_name, budget):
             log.warning("[%s] %s over daily budget, skipping", stage, provider_name)
