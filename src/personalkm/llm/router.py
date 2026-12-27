@@ -165,7 +165,10 @@ def route(
             errors.append(f"{candidate}: disallowed by provider policy")
             continue
         provider_cfg = cfg.get("providers", {}).get(provider_name, {})
-        max_out = int(provider_cfg.get("max_output_tokens", stage_cfg.get("max_output_tokens", 1000)))
+        provider_overrides = stage_cfg.get("provider_max_output_tokens", {})
+        max_out = int(provider_overrides.get(
+            provider_name, stage_cfg.get("max_output_tokens", 1000)
+        ))
         budget = budgets.get(provider_name, {}).get("daily_tokens", "unlimited")
         if usage.is_over_budget(provider_name, budget):
             log.warning("[%s] %s over daily budget, skipping", stage, provider_name)

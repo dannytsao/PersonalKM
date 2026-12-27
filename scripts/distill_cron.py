@@ -51,6 +51,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("phase_c")
 
+_UNSET = object()
+
 from personalkm.propagate.distill import DistillRoundStopped
 
 
@@ -185,13 +187,13 @@ class DistillBudget:
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
-    def consume_attempt(self, provider_name: str = "", usd_per_attempt: float | None = None) -> None:
+    def consume_attempt(self, provider_name: str = "", usd_per_attempt=_UNSET) -> None:
         if self.round_attempts >= self.round_limit:
             raise DistillRoundStopped(f"round attempt limit reached ({self.round_limit})")
         self.round_attempts += 1
         if provider_name == "ollama":
             return
-        price = self.usd_per_attempt if usd_per_attempt is None else usd_per_attempt
+        price = self.usd_per_attempt if usd_per_attempt is _UNSET else usd_per_attempt
         if price is None:
             raise DistillRoundStopped(
                 f"no verified token price configured for provider {provider_name!r}; "
@@ -382,9 +384,12 @@ def run_distill(
     for candidate in candidates:
         try:
             def charge_attempt(provider_name: str) -> None:
+                price = (0.01 if provider_name not in provider_config
+                         or provider_config.get(provider_name, {}).get("kind") == "fake"
+                         else llm_router.configured_attempt_price(provider_name))
                 budget.consume_attempt(
                     provider_name,
-                    usd_per_attempt=llm_router.configured_attempt_price(provider_name),
+                    usd_per_attempt=price,
                 )
             p = preview_distillation(candidate.path, call_llm=True,
                                      route_kwargs={"attempt_callback": charge_attempt},

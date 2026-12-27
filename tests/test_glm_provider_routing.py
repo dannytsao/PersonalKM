@@ -374,6 +374,84 @@ class GLMProviderRoutingTests(unittest.TestCase):
         saved = yaml.safe_load(state.read_text(encoding="utf-8"))
         self.assertEqual(saved[next(iter(saved))]["estimated_usd"], 0.01)
 
+    def test_repository_policy_blocks_paid_minimax_but_allows_ollama_in_glm_mode(self):
+        self._use_repository_config()
+        os.environ.update({"LLM_PROVIDER": "glm", "GLM_API_KEY": "glm-key",
+                           "GLM_BASE_URL": "https://operator.example/v1", "GLM_MODEL": "operator-model"})
+        class Fake:
+            def __init__(self, text=None): self.calls, self.text = 0, text
+            def complete(self, *args, **kwargs):
+                self.calls += 1
+                if self.text is None: raise LLMError("synthetic failure")
+                from personalkm.llm.base import Completion
+                return Completion(self.text, "fake/model", 1, 1)
+        glm, minimax = Fake(), Fake()
+        ollama = Fake('{"summary":"ok","key_facts":[]}')
+        providers = {"glm": glm, "minimax": minimax, "ollama": ollama}
+        with patch.object(router, "_provider", side_effect=lambda name: providers[name]), \
+             patch.object(router.usage, "is_over_budget", return_value=False), \
+             patch.object(router.alerts, "notify_llm_error"):
+            result = router.route("entity_distillation", "hello", expect_json=True)
+        self.assertEqual(result["summary"], "ok")
+        self.assertEqual(minimax.calls, 0)
+        self.assertEqual(ollama.calls, 1)
+
+    def test_repository_deepseek_mode_still_reaches_minimax_fallback(self):
+        self._use_repository_config()
+        os.environ.update({"LLM_PROVIDER": "deepseek", "DEEPSEEK_API_KEY": "deepseek-key",
+                           "DEEPSEEK_MODEL": "operator-model"})
+        class Fake:
+            def __init__(self, text=None): self.calls, self.text = 0, text
+            def complete(self, *args, **kwargs):
+                self.calls += 1
+                if self.text is None: raise LLMError("synthetic failure")
+                from personalkm.llm.base import Completion
+                return Completion(self.text, "fake/model", 1, 1)
+        deepseek, minimax = Fake(), Fake('{"summary":"ok","key_facts":[]}')
+        with patch.object(router, "_provider", side_effect=lambda name: {"deepseek": deepseek, "minimax": minimax}[name]), \
+             patch.object(router.usage, "is_over_budget", return_value=False):
+            result = router.route("entity_distillation", "hello", expect_json=True)
+        self.assertEqual(result["summary"], "ok")
+        self.assertEqual(minimax.calls, 1)
+
+    def test_unpriced_fallback_stops_phase_c_with_exit_75(self):
+        from scripts.distill_cron import run_distill
+        self._use_repository_config()
+        os.environ.update({"LLM_PROVIDER": "glm", "GLM_API_KEY": "glm-key",
+                           "GLM_BASE_URL": "https://operator.example/v1", "GLM_MODEL": "operator-model"})
+        vault = Path(self.tmp.name) / "vault"
+        page = vault / "wiki" / "entities" / "x.md"
+        page.parent.mkdir(parents=True)
+        page.write_text("---\ntitle: X\ncreated: 2026-01-01\n---\n\n" +
+                        "\n".join(f"### C{i} (2026-07-0{i})" for i in range(1, 6)), encoding="utf-8")
+        state = Path(self.tmp.name) / "budget.json"
+        os.environ["PERSONALKM_PHASE_C_BUDGET_FILE"] = str(state)
+        def fake_route(*args, **kwargs):
+            kwargs["attempt_callback"]("openai")
+            return {"summary": "never", "key_facts": []}
+        with patch("personalkm.propagate.distill.route", side_effect=fake_route), \
+             patch("scripts.distill_cron.run_git"), \
+             patch("personalkm.gitstate.ensure_clean_git_state", return_value=None):
+            result = run_distill(vault, limit=1, dry_run=True)
+        self.assertEqual(result["exit_code"], 75)
+
+    def test_stage_scoped_glm_token_override_preserves_other_caps(self):
+        self._use_repository_config()
+        os.environ.update({"LLM_PROVIDER": "glm", "GLM_API_KEY": "glm-key",
+                           "GLM_BASE_URL": "https://operator.example/v1", "GLM_MODEL": "operator-model",
+                           "MINIMAX_API_KEY": "minimax-key"})
+        with patch("openai.OpenAI", _FakeOpenAI):
+            router.route("capture_summary", "hello")
+            capture_call = _FakeOpenAI.calls[-1]
+            router.route("query_answer", "hello")
+            query_call = _FakeOpenAI.calls[-1]
+        self.assertEqual(capture_call["max_tokens"], 1000)
+        self.assertEqual(query_call["max_tokens"], 1500)
+        os.environ["LLM_PROVIDER"] = "deepseek"
+        with patch("openai.OpenAI", _FakeOpenAI):
+            router.route("entity_distillation", "hello", expect_json=True)
+        self.assertEqual(_FakeOpenAI.calls[-1]["max_tokens"], 4000)
+
 
 if __name__ == "__main__":
     unittest.main()

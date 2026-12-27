@@ -16,7 +16,7 @@ class OpenAICompatProvider(Provider):
         self.name = name
         self._api_key_env = api_key_env
         self._base_url = base_url        # None => api.openai.com
-        self._extra_body = extra_body or {}
+        self._extra_body = dict(extra_body or {})
         self._client = None
 
     def _get_client(self):

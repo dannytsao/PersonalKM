@@ -18,6 +18,7 @@ providers:
   ollama:
     kind: ollama
     base_url: http://localhost:11434
+    usd_per_attempt: 0  # Local inference; no cloud cost.
   claude:
     kind: anthropic                # enable by setting ANTHROPIC_API_KEY
     api_key_env: ANTHROPIC_API_KEY
@@ -37,7 +38,6 @@ providers:
     required_env: [GLM_API_KEY, GLM_BASE_URL, GLM_MODEL]
     usd_per_attempt: 0  # GLM-4.7-Flash standard API is free (official pricing Free); 0 means verified free, not unknown.
     # GLM reasoning consumes output budget; disable it for structured distillation.
-    max_output_tokens: 12000
     extra_body:
       thinking:
         type: disabled
@@ -135,6 +135,8 @@ stages:
     # headroom for reasoning + a full Traditional-Chinese JSON summary.
     max_output_tokens: 4000
     json_only: true
+    provider_max_output_tokens:
+      glm: 12000
     # In GLM mode, never spend on a paid fallback; free providers remain eligible.
     fallback_provider_policy:
       glm: free_only
