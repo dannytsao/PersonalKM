@@ -17,7 +17,11 @@ Every successful call is recorded to usage accounting.
 from __future__ import annotations
 
 import logging
+import math
 import os
+import random
+import re
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -41,6 +45,9 @@ CONFIG_PATH = Path(
 PROVIDER_ENV = "LLM_PROVIDER"
 DEFAULT_PROVIDER = "deepseek"
 SUPPORTED_ACTIVE_PROVIDERS = frozenset({"deepseek", "glm"})
+LOCAL_PROVIDER_OPTOUT_ENV = "PERSONALKM_DISABLE_LOCAL_PROVIDERS"
+RETRY_BASE_SECONDS = 2.0
+RETRY_CAP_SECONDS = 20.0
 
 
 @lru_cache(maxsize=1)
@@ -129,6 +136,52 @@ def configured_attempt_price(provider_name: str) -> float | None:
     return float(value) if value is not None else None
 
 
+def _local_provider_allowed(provider_name: str, provider_cfg: dict) -> bool:
+    """Keep local inference out of cloud workers unless explicitly enabled."""
+    if not provider_cfg.get("local_only"):
+        return True
+    false_values = {"", "0", "false", "no", "off"}
+    return not any(
+        os.environ.get(name, "").strip().lower() not in false_values
+        for name in ("RENDER", LOCAL_PROVIDER_OPTOUT_ENV)
+    )
+
+
+def _status_code(error: Exception) -> int | None:
+    response = getattr(error, "response", None)
+    return getattr(error, "status_code", None) or getattr(response, "status_code", None)
+
+
+def _is_rate_limited(error: Exception) -> bool:
+    status = _status_code(error)
+    if status in (429, 1305) or str(getattr(error, "code", "")) == "1305":
+        return True
+    # Z.ai can expose its application code only in the exception text.
+    return re.search(r"\b1305\b", str(error)) is not None and "429" in str(error)
+
+
+def _retry_after_seconds(error: Exception) -> float | None:
+    response = getattr(error, "response", None)
+    headers = getattr(error, "headers", None) or getattr(response, "headers", None)
+    if not headers:
+        return None
+    value = headers.get("retry-after") or headers.get("Retry-After")
+    try:
+        parsed = float(value) if value is not None else None
+        return max(0.0, parsed) if parsed is not None and math.isfinite(parsed) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _rate_limit_delay(retry_number: int, error: Exception) -> float:
+    retry_after = _retry_after_seconds(error)
+    if retry_after is not None:
+        return min(RETRY_CAP_SECONDS, retry_after)
+    backoff = min(RETRY_CAP_SECONDS, RETRY_BASE_SECONDS * (2 ** (retry_number - 1)))
+    # Small additive jitter avoids synchronized workers while preserving growth.
+    return min(RETRY_CAP_SECONDS, backoff + random.uniform(0.0, min(0.5, backoff * 0.25)))
+
+
 def route(
     stage: str,
     prompt: str,
@@ -165,6 +218,14 @@ def route(
             errors.append(f"{candidate}: disallowed by provider policy")
             continue
         provider_cfg = cfg.get("providers", {}).get(provider_name, {})
+        if not _local_provider_allowed(provider_name, provider_cfg):
+            reason = (
+                f"{provider_name} is local-only; skipped because Render/"
+                f"{LOCAL_PROVIDER_OPTOUT_ENV} disables local providers"
+            )
+            log.warning("[%s] %s", stage, reason)
+            errors.append(f"{candidate}: {reason}")
+            continue
         provider_overrides = stage_cfg.get("provider_max_output_tokens", {})
         max_out = int(provider_overrides.get(
             provider_name, stage_cfg.get("max_output_tokens", 1000)
@@ -176,7 +237,12 @@ def route(
             continue
 
         provider = _provider(provider_name)
-        for attempt in range(1, max_retries + 1):
+        attempt = 0
+        rate_limit_retries = 0
+        normal_failures = 0
+        normal_max_attempts = max_retries
+        while True:
+            attempt += 1
             if attempt_callback is not None:
                 attempt_callback(provider_name)
             try:
@@ -192,16 +258,39 @@ def route(
             except PaymentRequiredError:
                 raise
             except LLMError as e:  # unparseable JSON — retry same model once
+                normal_failures += 1
                 log.warning("[%s] %s attempt %d: %s", stage, candidate, attempt, e)
                 errors.append(f"{candidate}#{attempt}: {e}")
+                if normal_failures >= normal_max_attempts:
+                    break
             except Exception as e:  # transport/provider failure
-                status_code = getattr(e, "status_code", None)
-                response = getattr(e, "response", None)
-                status_code = status_code or getattr(response, "status_code", None)
+                status_code = _status_code(e)
                 if status_code == 402:
                     raise PaymentRequiredError("HTTP 402 payment required") from e
+                if _is_rate_limited(e):
+                    # max_retries remains the normal attempt count; rate-limit
+                    # retries get one additional attempt so max_retries=2 means
+                    # two sleeps and three real HTTP attempts. Each attempt
+                    # callback above is therefore charged independently.
+                    if rate_limit_retries < normal_max_attempts:
+                        rate_limit_retries += 1
+                        delay = _rate_limit_delay(rate_limit_retries, e)
+                        log.warning(
+                            "[%s] %s attempt %d rate-limited; retrying in %.2fs",
+                            stage, candidate, attempt, delay,
+                        )
+                        time.sleep(delay)
+                        # Rate-limit retries are additional real attempts, while
+                        # non-429 failures retain the historical max_retries cap.
+                        continue
+                    log.warning("[%s] %s rate-limit retries exhausted", stage, candidate)
+                    errors.append(f"{candidate}#{attempt}: {e}")
+                    break
                 log.warning("[%s] %s attempt %d failed: %s", stage, candidate, attempt, e)
                 errors.append(f"{candidate}#{attempt}: {e}")
+                normal_failures += 1
+                if normal_failures >= normal_max_attempts:
+                    break
 
     error = LLMError(f"All models exhausted for stage '{stage}': {errors}")
     alerts.notify_llm_error(stage, error)

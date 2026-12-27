@@ -65,7 +65,13 @@ def parse_json_strict(text: str) -> dict | list:
     """Parse JSON out of an LLM reply. Tolerates ```json fences and stray
     prose before/after ONE top-level object/array. Raises LLMError otherwise.
     """
-    cleaned = re.sub(r"```(?:json)?", "", text).strip().strip("`").strip()
+    # Reasoning-capable providers may put a private chain-of-thought block
+    # before the structured answer.  Only remove a *leading, closed* block;
+    # malformed/unclosed reasoning remains invalid JSON and fails closed.
+    cleaned = re.sub(r"^\s*<think>.*?</think>\s*", "", text, count=1, flags=re.DOTALL)
+    cleaned = re.sub(r"```(?:json)?", "", cleaned).strip().strip("`").strip()
+    if re.search(r"</?think\b", cleaned, re.IGNORECASE):
+        raise LLMError(f"Model returned unparseable JSON: {text[:200]!r}")
     try:
         return json.loads(cleaned)
     except json.JSONDecodeError:

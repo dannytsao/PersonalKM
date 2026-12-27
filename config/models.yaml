@@ -18,6 +18,7 @@ providers:
   ollama:
     kind: ollama
     base_url: http://localhost:11434
+    local_only: true  # skip on Render or when PERSONALKM_DISABLE_LOCAL_PROVIDERS is set
     usd_per_attempt: 0  # Local inference; no cloud cost.
   claude:
     kind: anthropic                # enable by setting ANTHROPIC_API_KEY
@@ -77,8 +78,10 @@ stages:
 
   # Cheap structured extraction: entities, tags, classification
   entity_extraction:
-    primary:  "ollama/qwen3.5:9b"
-    fallback: [minimax/MiniMax-M2.7-highspeed]
+    # deepseek/ is rewritten to the selected active provider (including GLM),
+    # so structured extraction uses GLM first when LLM_PROVIDER=glm.
+    primary:  deepseek/deepseek-flash
+    fallback: [minimax/MiniMax-M2.7-highspeed, "ollama/qwen3.5:9b"]
     max_output_tokens: 800
     json_only: true
 
