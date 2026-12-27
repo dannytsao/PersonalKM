@@ -300,10 +300,18 @@ class PhaseCReviewerGuards(unittest.TestCase):
 
     def test_nested_summary_does_not_strip_outer_text(self):
         from personalkm.propagate.distill import distillation_source
-        body = "<details>\nOUTER TEXT\n<details>\n<summary>LABEL</summary>INNER\n</details>\n</details>"
+        body = "## 濃縮摘要（2026-12-27）\n\nsummary\n\n<details>\nOUTER TEXT\n<details>\n<summary>LABEL</summary>INNER\n</details>\n</details>"
         extracted = distillation_source(body)
         self.assertIn("OUTER TEXT", extracted)
         self.assertIn("LABEL", extracted)
+
+    def test_apply_preserves_capture_paragraph_breaks(self):
+        from personalkm.propagate.distill import DistillationPreview, apply_distillation
+        with tempfile.TemporaryDirectory() as td:
+            page = Path(td) / "paragraphs.md"
+            page.write_text("---\ntitle: P\ncreated: 2026-12-01\n---\n\n### Capture 1 (2026-12-01)\n\nParagraph one.\n\nParagraph two.", encoding="utf-8")
+            apply_distillation(page, DistillationPreview(page, "P", True, "test", 1, proposed_summary="new"))
+            self.assertIn("Paragraph one.\n\nParagraph two.", page.read_text(encoding="utf-8"))
 
     def test_user_details_survives_source_and_apply(self):
         from personalkm.propagate.distill import DistillationPreview, apply_distillation, distillation_source

@@ -185,6 +185,9 @@ def _drop_orphan_closings(text: str) -> str:
         elif depth:
             depth -= 1
             out.append(tag)
+        elif text[match.end():].startswith("\n"):
+            pos = match.end() + 1
+            continue
         pos = match.end()
     out.append(text[pos:])
     return "".join(out)
@@ -204,7 +207,7 @@ def _unwrap_distillation_body(body: str) -> str:
     anchored_summary = re.match(r"^\s*<summary\b.*?</summary\s*>", inner, re.DOTALL | re.IGNORECASE)
     generated = bool(anchored_summary and re.search(r"<summary\b[^>]*>\s*原始 Captures", anchored_summary.group(0), re.IGNORECASE))
     if not generated:
-        generated = bool(re.search(r"## 濃縮摘要[（(].*?$", body[:start], re.MULTILINE))
+        generated = bool(re.search(r"^## 濃縮摘要[（(].*?$", body[:start], re.MULTILINE))
     if not generated:
         preserved = body[start:end]
         return "\n".join(part.strip() for part in (prefix, preserved, _unwrap_distillation_body(body[end:])) if part.strip())
@@ -223,7 +226,7 @@ def distillation_source(body: str) -> str:
     later captures may be appended outside it. Both regions therefore belong
     in the hash; only the generated ``## 濃縮摘要`` prefix is excluded.
     """
-    return re.sub(r"\n{2,}", "\n", _drop_orphan_closings(_unwrap_distillation_body(body))).strip()
+    return _drop_orphan_closings(_unwrap_distillation_body(body)).strip()
 
 
 def distillation_source_hash(body: str) -> str:
