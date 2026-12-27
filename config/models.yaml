@@ -11,12 +11,14 @@ providers:
     kind: openai_compat
     base_url: https://api.minimax.io/v1
     api_key_env: MINIMAX_API_KEY
+    usd_per_attempt: 0.01
   openai:
     kind: openai_compat            # base_url omitted => api.openai.com
     api_key_env: OPENAI_API_KEY
   ollama:
     kind: ollama
     base_url: http://localhost:11434
+    usd_per_attempt: 0  # Local inference; no cloud cost.
   claude:
     kind: anthropic                # enable by setting ANTHROPIC_API_KEY
     api_key_env: ANTHROPIC_API_KEY
@@ -35,6 +37,10 @@ providers:
     model_env: GLM_MODEL
     required_env: [GLM_API_KEY, GLM_BASE_URL, GLM_MODEL]
     usd_per_attempt: 0  # GLM-4.7-Flash standard API is free (official pricing Free); 0 means verified free, not unknown.
+    # GLM reasoning consumes output budget; disable it for structured distillation.
+    extra_body:
+      thinking:
+        type: disabled
   groq:
     kind: openai_compat            # transcription only for now — see below
     base_url: https://api.groq.com/openai/v1
@@ -129,6 +135,11 @@ stages:
     # headroom for reasoning + a full Traditional-Chinese JSON summary.
     max_output_tokens: 4000
     json_only: true
+    provider_max_output_tokens:
+      glm: 12000
+    # In GLM mode, never spend on a paid fallback; free providers remain eligible.
+    fallback_provider_policy:
+      glm: free_only
 
   # Capture bot: URL → summary + category JSON. Replaces the direct
   # AsyncOpenAI call in capture/link_processor.py:summarize_with_llm.

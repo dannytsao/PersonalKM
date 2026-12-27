@@ -110,6 +110,18 @@ class PhaseCDistillGuards(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 budget.consume_attempt()
 
+    def test_fallback_attempt_uses_actual_provider_price_for_daily_cap(self):
+        with tempfile.TemporaryDirectory() as td:
+            from scripts.distill_cron import DistillBudget
+            budget = DistillBudget(Path(td) / "budget.json", daily_usd=0.05, round_limit=50,
+                                   usd_per_attempt=0.0)
+            budget.consume_attempt("glm", usd_per_attempt=0.0)
+            budget.consume_attempt("minimax", usd_per_attempt=0.05)
+            with self.assertRaises(RuntimeError):
+                budget.consume_attempt("minimax", usd_per_attempt=0.05)
+            data = json.loads((Path(td) / "budget.json").read_text())
+            self.assertEqual(data[next(iter(data))]["estimated_usd"], 0.05)
+
     def test_http_402_stops_before_next_candidate(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

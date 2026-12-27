@@ -11,10 +11,12 @@ from .base import Completion, Provider
 
 
 class OpenAICompatProvider(Provider):
-    def __init__(self, name: str, *, api_key_env: str, base_url: str | None = None):
+    def __init__(self, name: str, *, api_key_env: str, base_url: str | None = None,
+                 extra_body: dict | None = None):
         self.name = name
         self._api_key_env = api_key_env
         self._base_url = base_url        # None => api.openai.com
+        self._extra_body = dict(extra_body or {})
         self._client = None
 
     def _get_client(self):
@@ -76,6 +78,8 @@ class OpenAICompatProvider(Provider):
         }
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
+        if self._extra_body:
+            kwargs["extra_body"] = self._extra_body
         resp = client.chat.completions.create(**kwargs)
         usage = resp.usage
         return Completion(
